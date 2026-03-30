@@ -2,8 +2,7 @@
 __pycache__/
 .venv/
 node_modules/
-output/*.log
-output/qieman-network-responses.json
+output
 scripts/.pycache
 scripts/node_modules
 scripts/output
