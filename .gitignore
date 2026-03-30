@@ -1,0 +1,9 @@
+.DS_Store
+__pycache__/
+.venv/
+node_modules/
+output/*.log
+output/qieman-network-responses.json
+scripts/.pycache
+scripts/node_modules
+scripts/output

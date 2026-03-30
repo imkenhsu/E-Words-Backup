@@ -1,0 +1,624 @@
+#!/usr/bin/env python3
+
+import json
+import re
+from html import unescape
+from html import escape
+from html.parser import HTMLParser
+from datetime import datetime
+from pathlib import Path
+
+
+INPUT_PATH = Path("/Users/zefeng/developer/e-word/output/qieman-network-responses.json")
+OUTPUT_PATH = Path("/Users/zefeng/developer/e-word/output/qieman-post-details.md")
+HTML_OUTPUT_PATH = Path("/Users/zefeng/developer/e-word/output/qieman-post-details.html")
+INDEX_MD_OUTPUT_PATH = Path("/Users/zefeng/developer/e-word/output/qieman-post-details-index.md")
+AUTHOR_NAME = "ETF拯救世界"
+TARGET_API = "/pmdj/v2/community/space/userCenterPost/list"
+
+
+def sanitize(text: str) -> str:
+    text = str(text or "").replace("\r", "")
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def extract_detail(contents) -> str:
+    if not isinstance(contents, list):
+        return ""
+    blocks = []
+    for item in contents:
+        if not isinstance(item, dict):
+            continue
+        detail = sanitize(item.get("detail", ""))
+        if detail:
+            blocks.append(detail)
+    return "\n\n".join(blocks).strip()
+
+
+def extract_images(images) -> list[str]:
+    if not isinstance(images, list):
+        return []
+    urls = []
+    for item in images:
+        if isinstance(item, str):
+            url = sanitize(item)
+        elif isinstance(item, dict):
+            url = first_nonempty(
+                item.get("url"),
+                item.get("imageUrl"),
+                item.get("src"),
+                item.get("originUrl"),
+            )
+        else:
+            url = ""
+        if url and url not in urls:
+            urls.append(url)
+    return urls
+
+
+class RichTextToMarkdown(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.parts = []
+        self.pending_cell = False
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "br":
+            self.parts.append("\n")
+        elif tag in {"p", "div"}:
+            if self.parts and not self.parts[-1].endswith("\n\n"):
+                self.parts.append("\n\n")
+        elif tag == "li":
+            if self.parts and not self.parts[-1].endswith("\n"):
+                self.parts.append("\n")
+            self.parts.append("- ")
+        elif tag == "tr":
+            if self.parts and not self.parts[-1].endswith("\n"):
+                self.parts.append("\n")
+        elif tag in {"td", "th"}:
+            if self.pending_cell:
+                self.parts.append(" | ")
+            self.pending_cell = True
+        elif tag == "img":
+            src = attrs.get("src", "").strip()
+            if src:
+                self.parts.append(f"\n\n![image]({src})\n\n")
+
+    def handle_endtag(self, tag):
+        if tag in {"p", "div"}:
+            if not self.parts or not self.parts[-1].endswith("\n\n"):
+                self.parts.append("\n\n")
+        elif tag == "tr":
+            self.parts.append("\n")
+            self.pending_cell = False
+        elif tag in {"table", "ul", "ol"}:
+            self.parts.append("\n\n")
+
+    def handle_data(self, data):
+        text = unescape(data)
+        if text:
+            self.parts.append(text)
+
+    def get_text(self) -> str:
+        text = "".join(self.parts)
+        text = text.replace("\xa0", " ")
+        text = re.sub(r"[ \t]+\n", "\n", text)
+        text = re.sub(r"\n{3,}", "\n\n", text)
+        return text.strip()
+
+
+def rich_to_markdown_text(rich_html: str) -> str:
+    parser = RichTextToMarkdown()
+    parser.feed(rich_html or "")
+    return sanitize(parser.get_text())
+
+
+def first_nonempty(*values) -> str:
+    for value in values:
+        value = sanitize(value)
+        if value:
+            return value
+    return ""
+
+
+def post_title(post: dict, detail: str) -> str:
+    title = first_nonempty(post.get("title"), post.get("content", {}).get("title"))
+    if title:
+        return title
+
+    first_line = detail.splitlines()[0].strip() if detail else ""
+    if not first_line:
+        return f"帖子 {post.get('id', '')}".strip()
+    return first_line[:40] + ("..." if len(first_line) > 40 else "")
+
+
+def fmt_time(value: str) -> str:
+    value = sanitize(value)
+    if not value:
+        return ""
+    try:
+        return datetime.fromisoformat(value).strftime("%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return value
+
+
+def month_key(post: dict) -> str:
+    created_at = post.get("createdAt", "")
+    if re.match(r"\d{4}-\d{2}-\d{2}", created_at):
+        return created_at[:7]
+    return "未知时间"
+
+
+def month_anchor(key: str) -> str:
+    return f"month-{key.replace('-', '')}" if key != "未知时间" else "month-unknown"
+
+
+def post_anchor(post: dict) -> str:
+    post_id = sanitize(post.get("id", ""))
+    return f"post-{post_id}" if post_id else "post-unknown"
+
+
+def is_long_post(post: dict) -> bool:
+    body = sanitize(post.get("body", ""))
+    return len(body) > 900 or body.count("\n") > 14
+
+
+def post_summary(post: dict, limit: int = 90) -> str:
+    summary = sanitize(post.get("body", "").splitlines()[0])
+    if len(summary) > limit:
+        return summary[:limit] + "..."
+    return summary or "无"
+
+
+def detail_to_html(text: str) -> str:
+    paragraphs = [p.strip() for p in text.split("\n\n") if p.strip()]
+    if not paragraphs:
+        return ""
+    return "\n".join(
+        f'<p class="detail-paragraph">{escape(paragraph).replace(chr(10), "<br>")}</p>'
+        for paragraph in paragraphs
+    )
+
+
+def rich_to_html_block(rich_html: str) -> str:
+    return rich_html or ""
+
+
+def images_to_markdown(urls: list[str]) -> str:
+    if not urls:
+        return ""
+    return "\n\n".join(f"![image]({url})" for url in urls)
+
+
+def images_to_html(urls: list[str]) -> str:
+    if not urls:
+        return ""
+    blocks = ['<div class="post-images">']
+    for url in urls:
+        blocks.append(f'  <img class="post-image" src="{escape(url)}" alt="">')
+    blocks.append("</div>")
+    return "\n".join(blocks)
+
+
+def append_images(markdown_body: str, html_body: str, image_urls: list[str]) -> tuple[str, str]:
+    if not image_urls:
+        return markdown_body, html_body
+
+    image_md = images_to_markdown(image_urls)
+    image_html = images_to_html(image_urls)
+
+    merged_md = markdown_body.strip()
+    if image_md:
+        merged_md = f"{merged_md}\n\n{image_md}".strip()
+
+    merged_html = html_body.strip()
+    if image_html:
+        merged_html = f"{merged_html}\n{image_html}".strip()
+
+    return merged_md, merged_html
+
+
+def main() -> None:
+    raw = json.loads(INPUT_PATH.read_text(encoding="utf-8"))
+    posts_by_id = {}
+
+    for entry in raw:
+        url = str(entry.get("url", ""))
+        if TARGET_API not in url:
+            continue
+
+        body = entry.get("body")
+        if not isinstance(body, list):
+            continue
+
+        for post in body:
+            if not isinstance(post, dict):
+                continue
+            if sanitize(post.get("userName", "")) != AUTHOR_NAME:
+                continue
+
+            detail = extract_detail(post.get("content", {}).get("contents"))
+            rich_content = sanitize(post.get("richContent", ""))
+            image_urls = extract_images(post.get("content", {}).get("images"))
+            if not detail and not rich_content and not image_urls:
+                continue
+
+            content_source = "detail"
+            markdown_body = detail
+            html_body = detail_to_html(detail)
+
+            if not markdown_body and rich_content:
+                content_source = "richContent"
+                markdown_body = rich_to_markdown_text(rich_content)
+                html_body = rich_to_html_block(rich_content)
+
+            markdown_body, html_body = append_images(markdown_body, html_body, image_urls)
+
+            if not markdown_body and not image_urls:
+                continue
+
+            post_id = str(post.get("id", ""))
+            record = {
+                "id": post_id,
+                "title": post_title(post, markdown_body),
+                "createdAt": fmt_time(post.get("createdAt", "")),
+                "modified": fmt_time(post.get("modified", "")),
+                "likeNum": post.get("likeNum", 0),
+                "commentNum": post.get("commentNum", 0),
+                "groupName": sanitize(post.get("groupInfo", {}).get("groupName", "")),
+                "intro": sanitize(post.get("content", {}).get("intro", "")),
+                "body": markdown_body,
+                "htmlBody": html_body,
+                "contentSource": content_source,
+            }
+
+            existing = posts_by_id.get(post_id)
+            if not existing:
+                posts_by_id[post_id] = record
+                continue
+
+            if len(record["body"]) > len(existing["body"]):
+                posts_by_id[post_id] = record
+
+    posts = sorted(
+        posts_by_id.values(),
+        key=lambda item: (item["createdAt"], item["id"]),
+        reverse=True,
+    )
+    month_groups = {}
+    for post in posts:
+        key = month_key(post)
+        month_groups.setdefault(key, []).append(post)
+
+    lines = [
+        f"# {AUTHOR_NAME} 发言整理",
+        "",
+        f"共整理出 **{len(posts)}** 篇帖子正文，来源：`qieman-network-responses.json` 中 `contents[].detail` 和 `richContent` 字段。",
+        "",
+        "> 说明：标题为空时，使用正文首行作为临时标题；若 `detail` 为空，则回退使用 `richContent` 富文本。",
+        "",
+        "---",
+        "",
+    ]
+
+    for index, post in enumerate(posts, start=1):
+        lines.extend(
+            [
+                f"## {index}. {post['title']}",
+                "",
+                f"- 帖子 ID：`{post['id']}`",
+                f"- 发布时间：{post['createdAt'] or '未知'}",
+                f"- 最近更新：{post['modified'] or '未知'}",
+                f"- 小组：{post['groupName'] or '未知'}",
+                f"- 点赞：{post['likeNum']}",
+                f"- 评论：{post['commentNum']}",
+                f"- 正文来源：`{post['contentSource']}`",
+                "",
+                post["body"],
+                "",
+                "---",
+                "",
+            ]
+        )
+
+    OUTPUT_PATH.write_text("\n".join(lines), encoding="utf-8")
+    index_lines = [
+        f"# {AUTHOR_NAME} 发言目录索引",
+        "",
+        f"共整理出 **{len(posts)}** 篇帖子，按月份分组如下。",
+        "",
+        "## 月份目录",
+        "",
+    ]
+
+    for key in sorted(month_groups.keys(), reverse=True):
+        anchor = month_anchor(key)
+        count = len(month_groups[key])
+        index_lines.append(f"- [{key}（{count} 篇）](#{anchor})")
+
+    index_lines.extend(["", "---", ""])
+
+    running_index = 1
+    for key in sorted(month_groups.keys(), reverse=True):
+        anchor = month_anchor(key)
+        index_lines.extend([f'## <a id="{anchor}"></a>{key}', ""])
+        for post in month_groups[key]:
+            summary = post_summary(post, 80)
+            html_link = f"./qieman-post-details.html#{post_anchor(post)}"
+            index_lines.extend(
+                [
+                    f"### {running_index}. [{post['title']}]({html_link})",
+                    "",
+                    f"- 帖子 ID：`{post['id']}`",
+                    f"- 发布时间：{post['createdAt'] or '未知'}",
+                    f"- 小组：{post['groupName'] or '未知'}",
+                    f"- 点赞：{post['likeNum']}",
+                    f"- 评论：{post['commentNum']}",
+                    f"- 正文来源：`{post['contentSource']}`",
+                    f"- 摘要：{summary or '无'}",
+                    "",
+                ]
+            )
+            running_index += 1
+        index_lines.extend(["---", ""])
+
+    INDEX_MD_OUTPUT_PATH.write_text("\n".join(index_lines), encoding="utf-8")
+    html_parts = [
+        "<!doctype html>",
+        '<html lang="zh-CN">',
+        "<head>",
+        '  <meta charset="utf-8">',
+        '  <meta name="viewport" content="width=device-width, initial-scale=1">',
+        f"  <title>{AUTHOR_NAME} 发言整理</title>",
+        "  <style>",
+        "    :root {",
+        "      --bg: #f4efe6;",
+        "      --paper: #fffdf8;",
+        "      --ink: #1f2937;",
+        "      --muted: #6b7280;",
+        "      --accent: #c2410c;",
+        "      --accent-soft: #fff1e8;",
+        "      --line: #eadfce;",
+        "      --shadow: 0 16px 40px rgba(120, 53, 15, 0.08);",
+        "    }",
+        "    * { box-sizing: border-box; }",
+        "    html { scroll-behavior: smooth; }",
+        "    body { margin: 0; font-family: 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif; background: radial-gradient(circle at top, #fff7ed 0%, var(--bg) 45%, #efe7db 100%); color: var(--ink); line-height: 1.8; }",
+        "    .page { max-width: 1320px; margin: 0 auto; padding: 24px 20px 80px; }",
+        "    .hero { margin-bottom: 18px; }",
+        "    h1 { margin: 0 0 10px; font-size: 36px; line-height: 1.2; }",
+        "    .summary { color: var(--muted); font-size: 16px; }",
+        "    .quick-nav { display: flex; gap: 10px; flex-wrap: wrap; margin: 16px 0 22px; }",
+        "    .chip { display: inline-flex; align-items: center; padding: 8px 12px; border-radius: 999px; text-decoration: none; color: #9a3412; background: rgba(255, 241, 232, 0.95); border: 1px solid #f3c9ae; font-size: 14px; font-weight: 700; }",
+        "    .layout { display: grid; grid-template-columns: 320px minmax(0, 1fr); gap: 22px; align-items: start; }",
+        "    .sidebar { position: sticky; top: 18px; max-height: calc(100vh - 36px); overflow: auto; background: rgba(255, 253, 248, 0.92); border: 1px solid var(--line); border-radius: 22px; box-shadow: var(--shadow); padding: 16px; }",
+        "    .sidebar-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }",
+        "    .sidebar-title { margin: 0; font-size: 20px; color: #7c2d12; }",
+        "    .sidebar-note { color: var(--muted); font-size: 13px; }",
+        "    .search { width: 100%; border: 1px solid #e7cdb9; border-radius: 14px; padding: 11px 14px; background: #fffaf5; font-size: 14px; margin-bottom: 14px; }",
+        "    .toc-month { border-top: 1px solid #f0e2d6; padding-top: 10px; margin-top: 10px; }",
+        "    .toc-month:first-of-type { border-top: 0; padding-top: 0; margin-top: 0; }",
+        "    .toc-month-toggle { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 10px; background: transparent; border: 0; padding: 8px 4px; cursor: pointer; color: #7c2d12; font-size: 15px; font-weight: 800; text-align: left; }",
+        "    .toc-month-toggle .count { color: var(--muted); font-size: 12px; font-weight: 700; }",
+        "    .toc-posts { display: none; gap: 6px; flex-direction: column; padding: 4px 0 8px 0; }",
+        "    .toc-month.open .toc-posts { display: flex; }",
+        "    .toc-post-link { display: block; padding: 8px 10px; border-radius: 12px; background: #fff6ef; color: #8a3412; text-decoration: none; font-size: 13px; border: 1px solid #f2d8c5; line-height: 1.45; }",
+        "    .toc-post-link:hover, .toc-post-link.active { background: #ffe8d8; border-color: #ecb38d; }",
+        "    .content { min-width: 0; }",
+        "    .month-section { margin: 30px 0 14px; scroll-margin-top: 20px; }",
+        "    .month-heading { margin: 0; font-size: 26px; color: #7c2d12; }",
+        "    .post { background: linear-gradient(180deg, rgba(255,255,255,0.98), rgba(255,250,245,0.96)); border: 1px solid var(--line); border-radius: 22px; padding: 24px 26px; margin: 22px 0; box-shadow: var(--shadow); scroll-margin-top: 20px; }",
+        "    .post-title { margin: 0 0 12px; font-size: 24px; line-height: 1.35; }",
+        "    .meta { color: var(--muted); font-size: 14px; margin-bottom: 18px; }",
+        "    .meta span { margin-right: 14px; white-space: nowrap; }",
+        "    .post-summary { color: #9a3412; font-size: 15px; margin: 10px 0 16px; font-weight: 700; }",
+        "    .detail { background: var(--accent-soft); border-left: 6px solid var(--accent); border-radius: 16px; padding: 18px 18px 18px 20px; }",
+        "    .detail-shell { position: relative; }",
+        "    .detail-shell.collapsed .detail { max-height: 420px; overflow: hidden; }",
+        "    .detail-shell.collapsed::after { content: ''; position: absolute; left: 0; right: 0; bottom: 56px; height: 120px; border-radius: 0 0 16px 16px; background: linear-gradient(180deg, rgba(255,241,232,0), rgba(255,241,232,0.92) 55%, rgba(255,241,232,1) 100%); pointer-events: none; }",
+        "    .toggle-btn { margin-top: 12px; border: 0; border-radius: 12px; background: #c2410c; color: white; padding: 10px 14px; font-size: 14px; font-weight: 800; cursor: pointer; box-shadow: 0 8px 20px rgba(194, 65, 12, 0.18); }",
+        "    .toggle-btn:hover { background: #9a3412; }",
+        "    .detail-paragraph { margin: 0 0 14px; color: #7c2d12; font-size: 18px; font-weight: 600; letter-spacing: 0.01em; }",
+        "    .detail-paragraph:last-child { margin-bottom: 0; }",
+        "    .rich p, .rich li, .rich td, .rich th { color: #7c2d12; font-size: 18px; font-weight: 600; }",
+        "    .rich img { max-width: min(100%, 720px); max-height: 480px; width: auto; height: auto; border-radius: 12px; display: block; margin: 14px auto; object-fit: contain; }",
+        "    .post-images { display: grid; gap: 14px; margin-top: 18px; }",
+        "    .post-image, .rich img { cursor: zoom-in; }",
+        "    .post-image { max-width: min(100%, 720px); max-height: 480px; width: auto; height: auto; border-radius: 14px; display: block; margin: 0 auto; object-fit: contain; box-shadow: 0 8px 20px rgba(120, 53, 15, 0.12); }",
+        "    .rich table { width: 100%; border-collapse: collapse; margin: 14px 0; background: rgba(255,255,255,0.75); }",
+        "    .rich td, .rich th { border: 1px solid #e5c9b8; padding: 8px 10px; vertical-align: top; }",
+        "    .rich ul, .rich ol { padding-left: 22px; }",
+        "    .empty-tip { display: none; color: var(--muted); font-size: 13px; padding: 8px 2px 2px; }",
+        "    .empty-tip.show { display: block; }",
+        "    .lightbox { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; padding: 28px; background: rgba(23, 18, 15, 0.82); z-index: 999; }",
+        "    .lightbox.show { display: flex; }",
+        "    .lightbox-image { max-width: min(92vw, 1600px); max-height: 88vh; border-radius: 18px; box-shadow: 0 30px 80px rgba(0, 0, 0, 0.35); background: white; }",
+        "    .lightbox-close { position: absolute; top: 18px; right: 18px; width: 42px; height: 42px; border: 0; border-radius: 999px; background: rgba(255,255,255,0.92); color: #7c2d12; font-size: 24px; cursor: pointer; }",
+        "    @media (max-width: 980px) { .layout { grid-template-columns: 1fr; } .sidebar { position: relative; top: 0; max-height: none; } }",
+        "    @media (max-width: 700px) { .page { padding: 20px 14px 56px; } h1 { font-size: 28px; } .post { padding: 18px; border-radius: 18px; } .post-title { font-size: 20px; } .detail-paragraph, .rich p, .rich li, .rich td, .rich th { font-size: 17px; } }",
+        "  </style>",
+        "</head>",
+        "<body>",
+        '  <main class="page" id="top">',
+        '    <section class="hero">',
+        f"      <h1>{escape(AUTHOR_NAME)} 发言整理</h1>",
+        f'      <div class="summary">共整理出 <strong>{len(posts)}</strong> 篇帖子正文。左侧目录支持按月份折叠和标题筛选，长帖可以展开全文。</div>',
+        '      <div class="quick-nav">',
+        '        <a class="chip" href="#top">回到顶部</a>',
+    ]
+
+    for key in sorted(month_groups.keys(), reverse=True):
+        html_parts.append(f'        <a class="chip" href="#{month_anchor(key)}">{escape(key)} ({len(month_groups[key])})</a>')
+
+    html_parts.extend(
+        [
+            "      </div>",
+            "    </section>",
+            '    <section class="layout">',
+            '      <aside class="sidebar">',
+            '        <div class="sidebar-head">',
+            '          <h2 class="sidebar-title">目录导航</h2>',
+            f'          <span class="sidebar-note">{len(posts)} 篇</span>',
+            "        </div>",
+            '        <input id="toc-search" class="search" type="search" placeholder="搜索标题或帖子 ID">',
+            '        <div id="empty-tip" class="empty-tip">没有匹配结果，换个关键词试试。</div>',
+        ]
+    )
+
+    for i, key in enumerate(sorted(month_groups.keys(), reverse=True)):
+        open_class = "toc-month open" if i < 2 else "toc-month"
+        html_parts.extend(
+            [
+                f'        <section class="{open_class}" data-month="{escape(key)}">',
+                f'          <button class="toc-month-toggle" type="button" onclick="toggleMonth(this)">',
+                f'            <span>{escape(key)}</span>',
+                f'            <span class="count">{len(month_groups[key])} 篇</span>',
+                "          </button>",
+                '          <div class="toc-posts">',
+            ]
+        )
+        for post in month_groups[key]:
+            html_parts.append(
+                f'            <a class="toc-post-link" href="#{post_anchor(post)}" data-target="{post_anchor(post)}" data-title="{escape(post["title"]).lower()}" data-id="{escape(post["id"]).lower()}">{escape(post["title"])}</a>'
+            )
+        html_parts.extend(["          </div>", "        </section>"])
+
+    html_parts.extend(['      </aside>', '      <section class="content">'])
+
+    index = 1
+    for key in sorted(month_groups.keys(), reverse=True):
+        html_parts.extend([f'        <section class="month-section" id="{month_anchor(key)}">', f'          <h2 class="month-heading">{escape(key)}</h2>', "        </section>"])
+        for post in month_groups[key]:
+            shell_class = "detail-shell collapsed" if is_long_post(post) else "detail-shell"
+            html_parts.extend(
+                [
+                    f'        <article class="post" id="{post_anchor(post)}">',
+                    f'          <h2 class="post-title">{index}. {escape(post["title"])}</h2>',
+                    '          <div class="meta">',
+                    f'            <span>帖子 ID: {escape(post["id"])}</span>',
+                    f'            <span>发布时间: {escape(post["createdAt"] or "未知")}</span>',
+                    f'            <span>小组: {escape(post["groupName"] or "未知")}</span>',
+                    f'            <span>点赞: {post["likeNum"]}</span>',
+                    f'            <span>评论: {post["commentNum"]}</span>',
+                    f'            <span>正文来源: {escape(post["contentSource"])}</span>',
+                    "          </div>",
+                    f'          <div class="post-summary">{escape(post_summary(post, 120))}</div>',
+                    f'          <div class="{shell_class}">',
+                    f'            <div class="detail rich">{post["htmlBody"]}</div>',
+                ]
+            )
+            if is_long_post(post):
+                html_parts.append('            <button class="toggle-btn" type="button" onclick="togglePost(this)">展开全文</button>')
+            html_parts.extend(["          </div>", "        </article>"])
+            index += 1
+
+    html_parts.extend(
+        [
+            "      </section>",
+            "    </section>",
+            "  </main>",
+            '  <div id="lightbox" class="lightbox" aria-hidden="true">',
+            '    <button class="lightbox-close" type="button" aria-label="关闭预览" onclick="closeLightbox()">×</button>',
+            '    <img id="lightbox-image" class="lightbox-image" src="" alt="">',
+            "  </div>",
+            "  <script>",
+            "    function togglePost(button) {",
+            "      const shell = button.parentElement;",
+            "      const collapsed = shell.classList.toggle('collapsed');",
+            "      button.textContent = collapsed ? '展开全文' : '收起全文';",
+            "    }",
+            "    function toggleMonth(button) {",
+            "      button.parentElement.classList.toggle('open');",
+            "    }",
+            "    const searchInput = document.getElementById('toc-search');",
+            "    const emptyTip = document.getElementById('empty-tip');",
+            "    const monthSections = Array.from(document.querySelectorAll('.toc-month'));",
+            "    const postLinks = Array.from(document.querySelectorAll('.toc-post-link'));",
+            "    searchInput.addEventListener('input', () => {",
+            "      const keyword = searchInput.value.trim().toLowerCase();",
+            "      let visibleCount = 0;",
+            "      monthSections.forEach((month) => {",
+            "        let monthVisible = 0;",
+            "        month.querySelectorAll('.toc-post-link').forEach((link) => {",
+            "          const matched = !keyword || link.dataset.title.includes(keyword) || link.dataset.id.includes(keyword);",
+            "          link.style.display = matched ? 'block' : 'none';",
+            "          if (matched) monthVisible += 1;",
+            "        });",
+            "        month.style.display = monthVisible ? 'block' : 'none';",
+            "        if (keyword && monthVisible) month.classList.add('open');",
+            "        visibleCount += monthVisible;",
+            "      });",
+            "      emptyTip.classList.toggle('show', visibleCount === 0);",
+            "    });",
+            "    postLinks.forEach((link) => {",
+            "      link.addEventListener('click', () => {",
+            "        postLinks.forEach((item) => item.classList.remove('active'));",
+            "        link.classList.add('active');",
+            "        const month = link.closest('.toc-month');",
+            "        if (month) month.classList.add('open');",
+            "      });",
+            "    });",
+            "    const posts = Array.from(document.querySelectorAll('.post'));",
+            "    const linkByTarget = new Map(postLinks.map((link) => [link.dataset.target, link]));",
+            "    function setActiveLink(id) {",
+            "      if (!id) return;",
+            "      postLinks.forEach((item) => item.classList.remove('active'));",
+            "      const activeLink = linkByTarget.get(id);",
+            "      if (!activeLink) return;",
+            "      activeLink.classList.add('active');",
+            "      const month = activeLink.closest('.toc-month');",
+            "      if (month) month.classList.add('open');",
+            "    }",
+            "    const observer = new IntersectionObserver((entries) => {",
+            "      const visible = entries",
+            "        .filter((entry) => entry.isIntersecting)",
+            "        .sort((a, b) => b.intersectionRatio - a.intersectionRatio);",
+            "      if (visible.length) setActiveLink(visible[0].target.id);",
+            "    }, { rootMargin: '-12% 0px -55% 0px', threshold: [0.15, 0.35, 0.6] });",
+            "    posts.forEach((post) => observer.observe(post));",
+            "    const initialHash = decodeURIComponent(window.location.hash || '').replace('#', '');",
+            "    if (initialHash) {",
+            "      setActiveLink(initialHash);",
+            "    } else if (posts.length) {",
+            "      setActiveLink(posts[0].id);",
+            "    }",
+            "    const lightbox = document.getElementById('lightbox');",
+            "    const lightboxImage = document.getElementById('lightbox-image');",
+            "    function openLightbox(src) {",
+            "      if (!src) return;",
+            "      lightboxImage.src = src;",
+            "      lightbox.classList.add('show');",
+            "      lightbox.setAttribute('aria-hidden', 'false');",
+            "      document.body.style.overflow = 'hidden';",
+            "    }",
+            "    function closeLightbox() {",
+            "      lightbox.classList.remove('show');",
+            "      lightbox.setAttribute('aria-hidden', 'true');",
+            "      lightboxImage.src = '';",
+            "      document.body.style.overflow = '';",
+            "    }",
+            "    window.closeLightbox = closeLightbox;",
+            "    document.querySelectorAll('.post-image, .rich img').forEach((img) => {",
+            "      img.addEventListener('click', () => openLightbox(img.currentSrc || img.src));",
+            "    });",
+            "    lightbox.addEventListener('click', (event) => {",
+            "      if (event.target === lightbox) closeLightbox();",
+            "    });",
+            "    document.addEventListener('keydown', (event) => {",
+            "      if (event.key === 'Escape' && lightbox.classList.contains('show')) closeLightbox();",
+            "    });",
+            "  </script>",
+            "</body>",
+            "</html>",
+        ]
+    )
+    HTML_OUTPUT_PATH.write_text("\n".join(html_parts), encoding="utf-8")
+    print(f"Wrote {len(posts)} posts to {OUTPUT_PATH}")
+    print(f"Wrote month index to {INDEX_MD_OUTPUT_PATH}")
+    print(f"Wrote styled HTML to {HTML_OUTPUT_PATH}")
+
+
+if __name__ == "__main__":
+    main()
