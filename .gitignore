@@ -1,8 +1,10 @@
 .DS_Store
 __pycache__/
+.pycache
 .venv/
 node_modules/
 output
 scripts/.pycache
 scripts/node_modules
 scripts/output
+BrowserPage/build/
