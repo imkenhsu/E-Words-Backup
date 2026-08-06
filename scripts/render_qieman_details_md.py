@@ -10,6 +10,7 @@ from pathlib import Path
 
 
 INPUT_PATH = Path("/Users/zefeng/developer/e-word/output/qieman-network-responses.json")
+ARCHIVE_PATH = Path("/Users/zefeng/developer/e-word/output/qieman-post-archive.json")
 OUTPUT_PATH = Path("/Users/zefeng/developer/e-word/output/qieman-post-details.md")
 HTML_OUTPUT_PATH = Path("/Users/zefeng/developer/e-word/output/qieman-post-details.html")
 INDEX_MD_OUTPUT_PATH = Path("/Users/zefeng/developer/e-word/output/qieman-post-details-index.md")
@@ -220,67 +221,93 @@ def append_images(markdown_body: str, html_body: str, image_urls: list[str]) -> 
     return merged_md, merged_html
 
 
-def main() -> None:
-    raw = json.loads(INPUT_PATH.read_text(encoding="utf-8"))
-    posts_by_id = {}
+def load_source_posts() -> tuple[list[dict], bool]:
+    """Prefer the append-only archive so posts that disappeared remain readable."""
+    if ARCHIVE_PATH.exists():
+        archive = json.loads(ARCHIVE_PATH.read_text(encoding="utf-8"))
+        archived_posts = archive.get("posts", {})
+        posts = []
+        for record in archived_posts.values():
+            post = record.get("post")
+            if not isinstance(post, dict):
+                continue
+            post_copy = dict(post)
+            post_copy["_archive"] = {
+                "visibility": record.get("visibility", "active"),
+                "missingCount": record.get("missingCount", 0),
+                "firstSeenAt": record.get("firstSeenAt", ""),
+                "lastSeenAt": record.get("lastSeenAt", ""),
+                "unavailableAt": record.get("unavailableAt", ""),
+            }
+            posts.append(post_copy)
+        return posts, True
 
+    raw = json.loads(INPUT_PATH.read_text(encoding="utf-8"))
+    posts = []
     for entry in raw:
         url = str(entry.get("url", ""))
         if TARGET_API not in url:
             continue
-
         body = entry.get("body")
-        if not isinstance(body, list):
+        if isinstance(body, list):
+            posts.extend(post for post in body if isinstance(post, dict))
+    return posts, False
+
+
+def main() -> None:
+    source_posts, using_archive = load_source_posts()
+    posts_by_id = {}
+
+    for post in source_posts:
+        if sanitize(post.get("userName", "")) != AUTHOR_NAME:
             continue
 
-        for post in body:
-            if not isinstance(post, dict):
-                continue
-            if sanitize(post.get("userName", "")) != AUTHOR_NAME:
-                continue
+        detail = extract_detail(post.get("content", {}).get("contents"))
+        rich_content = sanitize(post.get("richContent", ""))
+        image_urls = extract_images(post.get("content", {}).get("images"))
+        if not detail and not rich_content and not image_urls:
+            continue
 
-            detail = extract_detail(post.get("content", {}).get("contents"))
-            rich_content = sanitize(post.get("richContent", ""))
-            image_urls = extract_images(post.get("content", {}).get("images"))
-            if not detail and not rich_content and not image_urls:
-                continue
+        content_source = "detail"
+        markdown_body = detail
+        html_body = detail_to_html(detail)
 
-            content_source = "detail"
-            markdown_body = detail
-            html_body = detail_to_html(detail)
+        if not markdown_body and rich_content:
+            content_source = "richContent"
+            markdown_body = rich_to_markdown_text(rich_content)
+            html_body = rich_to_html_block(rich_content)
 
-            if not markdown_body and rich_content:
-                content_source = "richContent"
-                markdown_body = rich_to_markdown_text(rich_content)
-                html_body = rich_to_html_block(rich_content)
+        markdown_body, html_body = append_images(markdown_body, html_body, image_urls)
 
-            markdown_body, html_body = append_images(markdown_body, html_body, image_urls)
+        if not markdown_body and not image_urls:
+            continue
 
-            if not markdown_body and not image_urls:
-                continue
+        archive_meta = post.get("_archive", {})
+        post_id = str(post.get("id", ""))
+        record = {
+            "id": post_id,
+            "title": post_title(post, markdown_body),
+            "createdAt": fmt_time(post.get("createdAt", "")),
+            "modified": fmt_time(post.get("modified", "")),
+            "likeNum": post.get("likeNum", 0),
+            "commentNum": post.get("commentNum", 0),
+            "groupName": sanitize(post.get("groupInfo", {}).get("groupName", "")),
+            "intro": sanitize(post.get("content", {}).get("intro", "")),
+            "body": markdown_body,
+            "htmlBody": html_body,
+            "contentSource": content_source,
+            "visibility": archive_meta.get("visibility", "active"),
+            "unavailableAt": fmt_time(archive_meta.get("unavailableAt", "")),
+            "lastSeenAt": fmt_time(archive_meta.get("lastSeenAt", "")),
+        }
 
-            post_id = str(post.get("id", ""))
-            record = {
-                "id": post_id,
-                "title": post_title(post, markdown_body),
-                "createdAt": fmt_time(post.get("createdAt", "")),
-                "modified": fmt_time(post.get("modified", "")),
-                "likeNum": post.get("likeNum", 0),
-                "commentNum": post.get("commentNum", 0),
-                "groupName": sanitize(post.get("groupInfo", {}).get("groupName", "")),
-                "intro": sanitize(post.get("content", {}).get("intro", "")),
-                "body": markdown_body,
-                "htmlBody": html_body,
-                "contentSource": content_source,
-            }
+        existing = posts_by_id.get(post_id)
+        if not existing:
+            posts_by_id[post_id] = record
+            continue
 
-            existing = posts_by_id.get(post_id)
-            if not existing:
-                posts_by_id[post_id] = record
-                continue
-
-            if len(record["body"]) > len(existing["body"]):
-                posts_by_id[post_id] = record
+        if len(record["body"]) > len(existing["body"]):
+            posts_by_id[post_id] = record
 
     posts = sorted(
         posts_by_id.values(),
@@ -295,7 +322,7 @@ def main() -> None:
     lines = [
         f"# {AUTHOR_NAME} 发言整理",
         "",
-        f"共整理出 **{len(posts)}** 篇帖子正文，来源：`qieman-network-responses.json` 中 `contents[].detail` 和 `richContent` 字段。",
+        f"共整理出 **{len(posts)}** 篇帖子正文，来源：`{'qieman-post-archive.json（含已不可见帖子）' if using_archive else 'qieman-network-responses.json'}`。",
         "",
         "> 说明：标题为空时，使用正文首行作为临时标题；若 `detail` 为空，则回退使用 `richContent` 富文本。",
         "",
@@ -315,6 +342,7 @@ def main() -> None:
                 f"- 点赞：{post['likeNum']}",
                 f"- 评论：{post['commentNum']}",
                 f"- 正文来源：`{post['contentSource']}`",
+                *([f"- 可见状态：已不可见（最后可见：{post['lastSeenAt'] or '未知'}；确认时间：{post['unavailableAt'] or '未知'}）"] if post["visibility"] == "unavailable" else []),
                 "",
                 post["body"],
                 "",
@@ -392,6 +420,8 @@ def main() -> None:
         "    .summary { color: var(--muted); font-size: 16px; }",
         "    .quick-nav { display: flex; gap: 10px; flex-wrap: wrap; margin: 16px 0 22px; }",
         "    .chip { display: inline-flex; align-items: center; padding: 8px 12px; border-radius: 999px; text-decoration: none; color: #9a3412; background: rgba(255, 241, 232, 0.95); border: 1px solid #f3c9ae; font-size: 14px; font-weight: 700; }",
+        "    .backtop-sticky { position: fixed; top: 14px; right: 20px; z-index: 120; box-shadow: 0 10px 30px rgba(120, 53, 15, 0.14); opacity: 0; transform: translateY(-10px); pointer-events: none; transition: opacity 0.2s ease, transform 0.2s ease; }",
+        "    .backtop-sticky.show { opacity: 1; transform: translateY(0); pointer-events: auto; }",
         "    .layout { display: grid; grid-template-columns: 320px minmax(0, 1fr); gap: 22px; align-items: start; }",
         "    .sidebar { position: sticky; top: 18px; max-height: calc(100vh - 36px); overflow: auto; background: rgba(255, 253, 248, 0.92); border: 1px solid var(--line); border-radius: 22px; box-shadow: var(--shadow); padding: 16px; }",
         "    .sidebar-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }",
@@ -410,10 +440,12 @@ def main() -> None:
         "    .month-section { margin: 30px 0 14px; scroll-margin-top: 20px; }",
         "    .month-heading { margin: 0; font-size: 26px; color: #7c2d12; }",
         "    .post { background: linear-gradient(180deg, rgba(255,255,255,0.98), rgba(255,250,245,0.96)); border: 1px solid var(--line); border-radius: 22px; padding: 24px 26px; margin: 22px 0; box-shadow: var(--shadow); scroll-margin-top: 20px; }",
+        "    .post.unavailable { border-color: #d6a37b; background: linear-gradient(180deg, rgba(255,250,245,0.98), rgba(250,244,238,0.96)); }",
         "    .post-title { margin: 0 0 12px; font-size: 24px; line-height: 1.35; }",
         "    .meta { color: var(--muted); font-size: 14px; margin-bottom: 18px; }",
         "    .meta span { margin-right: 14px; white-space: nowrap; }",
         "    .post-summary { color: #9a3412; font-size: 15px; margin: 10px 0 16px; font-weight: 700; }",
+        "    .archive-status { display: inline-flex; margin: 0 0 14px; padding: 5px 10px; border-radius: 999px; color: #9a3412; background: #fff0e5; border: 1px solid #efc2a4; font-size: 13px; font-weight: 800; }",
         "    .detail { background: var(--accent-soft); border-left: 6px solid var(--accent); border-radius: 16px; padding: 18px 18px 18px 20px; }",
         "    .detail-shell { position: relative; }",
         "    .detail-shell.collapsed .detail { max-height: 420px; overflow: hidden; }",
@@ -437,10 +469,11 @@ def main() -> None:
         "    .lightbox-image { max-width: min(92vw, 1600px); max-height: 88vh; border-radius: 18px; box-shadow: 0 30px 80px rgba(0, 0, 0, 0.35); background: white; }",
         "    .lightbox-close { position: absolute; top: 18px; right: 18px; width: 42px; height: 42px; border: 0; border-radius: 999px; background: rgba(255,255,255,0.92); color: #7c2d12; font-size: 24px; cursor: pointer; }",
         "    @media (max-width: 980px) { .layout { grid-template-columns: 1fr; } .sidebar { position: relative; top: 0; max-height: none; } }",
-        "    @media (max-width: 700px) { .page { padding: 20px 14px 56px; } h1 { font-size: 28px; } .post { padding: 18px; border-radius: 18px; } .post-title { font-size: 20px; } .detail-paragraph, .rich p, .rich li, .rich td, .rich th { font-size: 17px; } }",
+        "    @media (max-width: 700px) { .page { padding: 20px 14px 56px; } .backtop-sticky { top: 10px; right: 12px; } h1 { font-size: 28px; } .post { padding: 18px; border-radius: 18px; } .post-title { font-size: 20px; } .detail-paragraph, .rich p, .rich li, .rich td, .rich th { font-size: 17px; } }",
         "  </style>",
         "</head>",
         "<body>",
+        '  <a id="backtop-sticky" class="chip backtop-sticky" href="#top">回到顶部</a>',
         '  <main class="page" id="top">',
         '    <section class="hero">',
         f"      <h1>{escape(AUTHOR_NAME)} 发言整理</h1>",
@@ -494,7 +527,7 @@ def main() -> None:
             shell_class = "detail-shell collapsed" if is_long_post(post) else "detail-shell"
             html_parts.extend(
                 [
-                    f'        <article class="post" id="{post_anchor(post)}">',
+                    f'        <article class="post {"unavailable" if post["visibility"] == "unavailable" else ""}" id="{post_anchor(post)}">',
                     f'          <h2 class="post-title">{index}. {escape(post["title"])}</h2>',
                     '          <div class="meta">',
                     f'            <span>帖子 ID: {escape(post["id"])}</span>',
@@ -504,6 +537,7 @@ def main() -> None:
                     f'            <span>评论: {post["commentNum"]}</span>',
                     f'            <span>正文来源: {escape(post["contentSource"])}</span>',
                     "          </div>",
+                    *( [f'          <div class="archive-status">该帖子已不可见，最后可见于 {escape(post["lastSeenAt"] or "未知")}</div>'] if post["visibility"] == "unavailable" else [] ),
                     f'          <div class="post-summary">{escape(post_summary(post, 120))}</div>',
                     f'          <div class="{shell_class}">',
                     f'            <div class="detail rich">{post["htmlBody"]}</div>',
@@ -533,6 +567,7 @@ def main() -> None:
             "      button.parentElement.classList.toggle('open');",
             "    }",
             "    const searchInput = document.getElementById('toc-search');",
+            "    const backtopSticky = document.getElementById('backtop-sticky');",
             "    const emptyTip = document.getElementById('empty-tip');",
             "    const monthSections = Array.from(document.querySelectorAll('.toc-month'));",
             "    const postLinks = Array.from(document.querySelectorAll('.toc-post-link'));",
@@ -584,6 +619,11 @@ def main() -> None:
             "    } else if (posts.length) {",
             "      setActiveLink(posts[0].id);",
             "    }",
+            "    function toggleBacktopSticky() {",
+            "      backtopSticky.classList.toggle('show', window.scrollY > 220);",
+            "    }",
+            "    window.addEventListener('scroll', toggleBacktopSticky, { passive: true });",
+            "    toggleBacktopSticky();",
             "    const lightbox = document.getElementById('lightbox');",
             "    const lightboxImage = document.getElementById('lightbox-image');",
             "    function openLightbox(src) {",
