@@ -1,0 +1,27 @@
+plugins { id 'com.android.application' }
+
+android {
+    namespace 'com.zefeng.eword'
+    compileSdk 36
+    defaultConfig {
+        applicationId 'com.zefeng.eword'
+        minSdk 26
+        targetSdk 36
+        versionCode 3
+        versionName '1.0.2'
+        testInstrumentationRunner 'com.zefeng.eword.SmokeTest'
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    sourceSets.main.assets.srcDir layout.buildDirectory.dir('generated/readerAssets')
+}
+
+tasks.register('prepareReader', Exec) {
+    workingDir rootProject.projectDir
+    commandLine 'python3', 'prepare_assets.py', layout.buildDirectory.dir('generated/readerAssets').get().asFile
+    inputs.files('../output/qieman-post-details.html', '../output/qieman-post-archive.json', 'prepare_assets.py')
+    outputs.dir layout.buildDirectory.dir('generated/readerAssets')
+}
+tasks.named('preBuild').configure { dependsOn 'prepareReader' }

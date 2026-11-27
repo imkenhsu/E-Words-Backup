@@ -1,0 +1,23 @@
+<resources>
+    <string name="app_name">ETF拯救世界</string>
+    <string name="directory">目录</string>
+    <string name="update">更新</string>
+    <string name="settings">设置</string>
+    <string name="loading">正在读取离线档案…</string>
+    <string name="updating">正在联网检查新发言，离线内容仍可阅读…</string>
+    <string name="read_failed">档案读取失败：%1$s</string>
+    <string name="sync_failed">更新失败，已保留原档案：%1$s</string>
+    <string name="notification_channel">发言更新</string>
+    <string name="notification_description">新增、编辑和已不可见发言的提醒</string>
+    <string name="background_on">关闭后台检查</string>
+    <string name="background_off">开启后台检查</string>
+    <string name="notification_settings">通知设置</string>
+    <string name="about">更新说明</string>
+    <string name="about_message">更新会直接从且慢读取发言，无需电脑。日常检查遇到已存档的帖子就停止；每 24 小时至少全量核对一次，以发现旧帖编辑或下架。首次全量更新建立提醒基线；之后提醒新增、编辑和已不可见的发言。连续两次全量检查未找到的帖子会标为不可见，历史正文仍保留。\n\n后台约每 15 分钟检查一次，实际时间由 Android、电量及网络决定。可在通知设置中允许提醒。图片需要联网，文字可离线阅读。</string>
+    <string name="no_browser">未找到可打开链接的浏览器</string>
+    <string name="schedule_failed">系统未能安排后台检查，请稍后重新开启</string>
+    <string name="archive_status">%1$d 篇归档 · %2$s</string>
+    <string name="bundled_snapshot">内置离线快照，点击更新获取最新发言</string>
+    <string name="last_sync">上次成功更新 %1$s</string>
+    <string name="background_error">后台更新失败：%1$s</string>
+</resources>
