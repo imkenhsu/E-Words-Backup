@@ -1,0 +1,240 @@
+/* macOS V1.2 Scheme A: compact single-row year-switched timeline bar with activity sparkbars. */
+.hero {
+  margin-bottom: 16px;
+}
+
+.hero-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.hero-actions {
+  margin-top: 10px;
+}
+
+.quick-nav.timeline-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: nowrap;
+  margin: 14px 0 18px;
+  padding: 8px 12px;
+  border-radius: 16px;
+  background: rgba(255, 253, 248, 0.88);
+  border: 1px solid var(--line);
+  box-shadow: 0 8px 24px rgba(120, 53, 15, 0.06);
+}
+
+.timeline-years {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 11px;
+  background: rgba(234, 223, 206, 0.45);
+  flex-shrink: 0;
+}
+
+.timeline-year-btn {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  border: 0;
+  border-radius: 8px;
+  padding: 6px 10px;
+  background: transparent;
+  color: #7c2d12;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.timeline-year-btn:hover {
+  background: rgba(255, 253, 248, 0.72);
+}
+
+.timeline-year-btn.active {
+  background: #ffffff;
+  color: #9a3412;
+  box-shadow: 0 2px 6px rgba(120, 53, 15, 0.12);
+}
+
+.timeline-year-count {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.timeline-divider {
+  width: 1px;
+  height: 24px;
+  background: var(--line);
+  flex-shrink: 0;
+}
+
+.timeline-months {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 1px 0;
+}
+
+.timeline-months::-webkit-scrollbar {
+  display: none;
+}
+
+.timeline-month {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 5px 10px 6px;
+  border-radius: 10px;
+  text-decoration: none;
+  color: #7c2d12;
+  background: transparent;
+  border: 1px solid transparent;
+  flex-shrink: 0;
+  min-width: 62px;
+  transition: background 0.15s ease, border-color 0.15s ease, transform 0.15s ease;
+}
+
+.timeline-month:hover {
+  background: rgba(255, 241, 232, 0.9);
+  border-color: #f0ccb3;
+  transform: translateY(-1px);
+}
+
+.timeline-month.active {
+  background: #fff1e8;
+  border-color: #e2a882;
+}
+
+.tm-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  line-height: 1.2;
+}
+
+.tm-label {
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.tm-count {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.timeline-month.active .tm-count {
+  color: #c2410c;
+}
+
+.tm-bar {
+  display: block;
+  width: 100%;
+  height: 3px;
+  border-radius: 999px;
+  background: rgba(194, 65, 12, 0.12);
+  overflow: hidden;
+}
+
+.tm-bar-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #e07a47, #c2410c);
+  opacity: 0.72;
+  transition: opacity 0.15s ease;
+}
+
+.tm-w-1 { width: 14%; }
+.tm-w-2 { width: 24%; }
+.tm-w-3 { width: 33%; }
+.tm-w-4 { width: 43%; }
+.tm-w-5 { width: 52%; }
+.tm-w-6 { width: 62%; }
+.tm-w-7 { width: 71%; }
+.tm-w-8 { width: 81%; }
+.tm-w-9 { width: 90%; }
+.tm-w-10 { width: 100%; }
+
+.timeline-month:hover .tm-bar-fill,
+.timeline-month.active .tm-bar-fill {
+  opacity: 1;
+}
+
+/* Dark theme */
+[data-theme=dark] .quick-nav.timeline-bar {
+  background: rgba(27, 37, 46, 0.9);
+  border-color: var(--line);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
+}
+
+[data-theme=dark] .timeline-years {
+  background: rgba(17, 24, 32, 0.72);
+}
+
+[data-theme=dark] .timeline-year-btn {
+  color: #d6c3b7;
+}
+
+[data-theme=dark] .timeline-year-btn:hover {
+  background: rgba(48, 37, 31, 0.6);
+}
+
+[data-theme=dark] .timeline-year-btn.active {
+  background: #30251f;
+  color: #ffc09f;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28);
+}
+
+[data-theme=dark] .timeline-month {
+  color: #e6cbbd;
+}
+
+[data-theme=dark] .timeline-month:hover {
+  background: rgba(48, 37, 31, 0.82);
+  border-color: #604332;
+}
+
+[data-theme=dark] .timeline-month.active {
+  background: #3b2a20;
+  border-color: #9e623f;
+  color: #ffe1d0;
+}
+
+[data-theme=dark] .timeline-month.active .tm-count {
+  color: #f0a078;
+}
+
+[data-theme=dark] .tm-bar {
+  background: rgba(237, 137, 86, 0.16);
+}
+
+[data-theme=dark] .tm-bar-fill {
+  background: linear-gradient(90deg, #d56636, #f0a078);
+}
+
+@media (max-width: 760px) {
+  .quick-nav.timeline-bar {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .timeline-divider {
+    display: none;
+  }
+}

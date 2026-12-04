@@ -1,4 +1,5 @@
 import AppKit
+import UserNotifications
 import WebKit
 
 private extension NSToolbarItem.Identifier {
@@ -17,6 +18,17 @@ private enum PreferenceKey {
     static let scrollY = "reader.scrollY"
     static let currentPostId = "reader.currentPostId"
     static let appearance = "reader.appearance"
+    static let autoCheckEnabled = "sync.autoCheckEnabled"
+    static let checkIntervalMinutes = "sync.checkIntervalMinutes"
+    static let keepInMenuBarOnClose = "app.keepInMenuBarOnClose"
+    static let lastSyncTimestamp = "sync.lastSyncTimestamp"
+    static let askedNotificationPermission = "notifications.asked"
+}
+
+private enum ReaderScheme {
+    static let scheme = "etf-reader"
+    static let origin = "etf-reader://app"
+    static let indexURL = URL(string: "etf-reader://app/index.html")!
 }
 
 @main
@@ -72,24 +84,42 @@ struct BrowserPageMain {
         // 文件菜单
         let fileMenuItem = NSMenuItem()
         let fileMenu = NSMenu(title: "文件")
-        let reloadItem = NSMenuItem(
-            title: "刷新最新发言",
-            action: #selector(BrowserPageApp.reloadArchive(_:)),
+
+        let syncItem = NSMenuItem(
+            title: "同步最新发言",
+            action: #selector(BrowserPageApp.syncNow(_:)),
             keyEquivalent: "r"
         )
-        reloadItem.target = delegate
-        fileMenu.addItem(reloadItem)
+        syncItem.target = delegate
+        fileMenu.addItem(syncItem)
+
+        let fullSyncItem = NSMenuItem(
+            title: "完整核对归档（检测编辑与下架）",
+            action: #selector(BrowserPageApp.fullSyncNow(_:)),
+            keyEquivalent: "r"
+        )
+        fullSyncItem.keyEquivalentModifierMask = [.command, .option]
+        fullSyncItem.target = delegate
+        fileMenu.addItem(fullSyncItem)
+
+        fileMenu.addItem(.separator())
+
+        let autoCheckMenuItem = NSMenuItem(title: "后台监控与通知", action: nil, keyEquivalent: "")
+        let autoCheckSubmenu = NSMenu(title: "后台监控与通知")
+        delegate.configureSyncPreferencesMenu(autoCheckSubmenu)
+        autoCheckMenuItem.submenu = autoCheckSubmenu
+        fileMenu.addItem(autoCheckMenuItem)
+
+        fileMenu.addItem(.separator())
 
         let revealItem = NSMenuItem(
-            title: "在访达中显示数据文件",
+            title: "在访达中显示归档目录",
             action: #selector(BrowserPageApp.revealArchiveInFinder(_:)),
             keyEquivalent: "R"
         )
         revealItem.keyEquivalentModifierMask = [.command, .shift]
         revealItem.target = delegate
         fileMenu.addItem(revealItem)
-
-        fileMenu.addItem(.separator())
 
         let printItem = NSMenuItem(
             title: "打印 / 导出 PDF…",
@@ -108,7 +138,7 @@ struct BrowserPageMain {
         fileMenuItem.submenu = fileMenu
         mainMenu.addItem(fileMenuItem)
 
-        // 编辑菜单（支持标准复制/粘贴/全选/查找）
+        // 编辑菜单
         let editMenuItem = NSMenuItem()
         let editMenu = NSMenu(title: "编辑")
         editMenu.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
@@ -255,32 +285,130 @@ struct BrowserPageMain {
 }
 
 final class BrowserPageApp: NSObject, NSApplicationDelegate {
+    private let archiveStore = ArchiveStore()
+    private let syncQueue = DispatchQueue(label: "com.zefeng.etf-salvation.sync", qos: .utility)
+    private let defaults = UserDefaults.standard
+
     private var window: NSWindow!
     private var webView: WKWebView!
+    private var statusItem: NSStatusItem?
+    private var statusMenu = NSMenu()
+    private var syncPreferencesMenu: NSMenu?
+
     private var searchToolbarItem: NSSearchToolbarItem?
     private var searchNavControl: NSSegmentedControl?
     private var searchStatusLabel: NSTextField?
     private var appearanceButton: NSButton?
+    private var refreshButton: NSButton?
 
-    private var currentArchiveURL: URL?
-    private var isUsingLiveArchive = false
-    private var loadedFileModificationDate: Date?
-    private var fileCheckTimer: Timer?
+    private var backgroundSyncTimer: Timer?
     private var searchDebounceTimer: Timer?
-    private var pendingRestoreState: (scrollY: Double, postId: String?, searchQuery: String?)?
+
+    private var isSyncing = false
+    private var hasPendingUnloadedUpdate = false
+    private var unreadChangeCount = 0
+    private var lastSyncStatusText: String?
+    private var lastSyncErrorText: String?
+    private var recentChanges: [SyncChangeItem] = []
+    private var cachedMetadata: ArchiveMetadata?
+
+    private var pendingRestoreState: (scrollY: Double, postId: String?)?
+    private var pendingTargetPostId: String?
     private var currentSearchQuery = ""
     private var currentAppearance = "system"
-    private var hasDetectedFileUpdate = false
+    private var isQuitting = false
 
-    private let defaults = UserDefaults.standard
+    private let supportedIntervals = [5, 10, 15, 30, 60]
+
+    private var autoCheckEnabled: Bool {
+        get {
+            if defaults.object(forKey: PreferenceKey.autoCheckEnabled) == nil { return true }
+            return defaults.bool(forKey: PreferenceKey.autoCheckEnabled)
+        }
+        set {
+            defaults.set(newValue, forKey: PreferenceKey.autoCheckEnabled)
+            rescheduleBackgroundSync()
+            refreshMenus()
+        }
+    }
+
+    private var checkIntervalMinutes: Int {
+        get {
+            let value = defaults.integer(forKey: PreferenceKey.checkIntervalMinutes)
+            return supportedIntervals.contains(value) ? value : 15
+        }
+        set {
+            defaults.set(newValue, forKey: PreferenceKey.checkIntervalMinutes)
+            rescheduleBackgroundSync()
+            refreshMenus()
+        }
+    }
+
+    private var keepInMenuBarOnClose: Bool {
+        get {
+            if defaults.object(forKey: PreferenceKey.keepInMenuBarOnClose) == nil { return true }
+            return defaults.bool(forKey: PreferenceKey.keepInMenuBarOnClose)
+        }
+        set {
+            defaults.set(newValue, forKey: PreferenceKey.keepInMenuBarOnClose)
+            refreshMenus()
+        }
+    }
+
+    // MARK: - Lifecycle
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        setupNotifications()
+        setupWebViewAndWindow()
+        setupStatusBarItem()
+        refreshMetadataAndStatus()
+        loadReader()
+        rescheduleBackgroundSync()
+
+        // Quiet startup sync if auto-check is enabled and enough time elapsed (or baseline not yet established).
+        if autoCheckEnabled {
+            let lastSync = defaults.double(forKey: PreferenceKey.lastSyncTimestamp)
+            let intervalSec = Double(checkIntervalMinutes * 60)
+            let baselineComplete = cachedMetadata?.baselineComplete ?? false
+            let due = !baselineComplete || lastSync <= 0 || Date().timeIntervalSince1970 - lastSync >= intervalSec
+            if due {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                    self?.performSync(forceFullScan: false, initiatedByUser: false)
+                }
+            }
+        }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        !keepInMenuBarOnClose
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        isQuitting = true
+        return .terminateNow
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            showMainWindow()
+        }
+        return true
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        backgroundSyncTimer?.invalidate()
+        searchDebounceTimer?.invalidate()
+        webView?.configuration.userContentController.removeScriptMessageHandler(forName: "reader")
+    }
+
+    private func setupWebViewAndWindow() {
         let userContentController = WKUserContentController()
         userContentController.add(self, name: "reader")
 
         let configuration = WKWebViewConfiguration()
         configuration.userContentController = userContentController
         configuration.defaultWebpagePreferences.allowsContentJavaScript = true
+        configuration.setURLSchemeHandler(self, forURLScheme: ReaderScheme.scheme)
 
         webView = WKWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = self
@@ -316,45 +444,445 @@ final class BrowserPageApp: NSObject, NSApplicationDelegate {
             applyWindowAppearance(savedAppearance)
         }
 
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-
         let savedScrollY = defaults.double(forKey: PreferenceKey.scrollY)
         let savedPostId = defaults.string(forKey: PreferenceKey.currentPostId)
         if savedScrollY > 0 || (savedPostId?.isEmpty == false) {
-            pendingRestoreState = (savedScrollY, savedPostId, nil)
+            pendingRestoreState = (savedScrollY, savedPostId)
         }
 
-        loadArchive()
-        startFileMonitor()
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        true
+    private func loadReader() {
+        webView.load(URLRequest(url: ReaderScheme.indexURL))
     }
 
-    func applicationWillTerminate(_ notification: Notification) {
-        fileCheckTimer?.invalidate()
-        searchDebounceTimer?.invalidate()
+    // MARK: - Notifications
+
+    private var canUseUserNotifications: Bool {
+        Bundle.main.bundleIdentifier != nil && Bundle.main.bundleURL.pathExtension == "app"
+    }
+
+    private func setupNotifications() {
+        guard canUseUserNotifications else { return }
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        if !defaults.bool(forKey: PreferenceKey.askedNotificationPermission) {
+            defaults.set(true, forKey: PreferenceKey.askedNotificationPermission)
+            center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
+        }
+    }
+
+    private func sendUpdateNotification(for result: SyncResult) {
+        guard canUseUserNotifications, !result.firstSync, result.hasChanges else { return }
+        let center = UNUserNotificationCenter.current()
+        center.getNotificationSettings { settings in
+            guard settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional else {
+                return
+            }
+            let content = UNMutableNotificationContent()
+            content.title = "ETF拯救世界"
+            if let subtitle = result.targetPostTitle, !subtitle.isEmpty {
+                content.subtitle = subtitle
+            }
+            content.body = result.summary
+            content.sound = .default
+            if let postId = result.targetPostId, !postId.isEmpty {
+                content.userInfo = ["postId": postId]
+            }
+            let request = UNNotificationRequest(
+                identifier: "qieman-update-\(result.observedAt)",
+                content: content,
+                trigger: nil
+            )
+            center.add(request, withCompletionHandler: nil)
+        }
+    }
+
+    // MARK: - Menu Bar Status Item
+
+    private func setupStatusBarItem() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem = item
+        updateStatusBarBadge()
+        item.menu = statusMenu
+        rebuildStatusMenu()
+    }
+
+    private func updateStatusBarBadge() {
+        guard let button = statusItem?.button else { return }
+        let symbolName = unreadChangeCount > 0 ? "lifepreserver.fill" : "lifepreserver"
+        let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "ETF拯救世界")
+        image?.isTemplate = true
+        button.image = image
+        button.imagePosition = .imageLeading
+        button.title = unreadChangeCount > 0 ? " \(unreadChangeCount)" : ""
+        button.toolTip = unreadChangeCount > 0
+            ? "ETF拯救世界 · 有 \(unreadChangeCount) 条未读更新"
+            : "ETF拯救世界 · 后台监控中"
+        NSApp.dockTile.badgeLabel = unreadChangeCount > 0 ? "\(unreadChangeCount)" : nil
+    }
+
+    func configureSyncPreferencesMenu(_ menu: NSMenu) {
+        syncPreferencesMenu = menu
+        populateSyncPreferencesMenu(menu)
+    }
+
+    private func populateSyncPreferencesMenu(_ menu: NSMenu) {
+        menu.removeAllItems()
+
+        let autoItem = NSMenuItem(
+            title: "开启自动后台检查",
+            action: #selector(toggleAutoCheck(_:)),
+            keyEquivalent: ""
+        )
+        autoItem.target = self
+        autoItem.state = autoCheckEnabled ? .on : .off
+        menu.addItem(autoItem)
+
+        let intervalParent = NSMenuItem(title: "检查频率（每 \(checkIntervalMinutes) 分钟）", action: nil, keyEquivalent: "")
+        let intervalSubmenu = NSMenu(title: "检查频率")
+        for minutes in supportedIntervals {
+            let item = NSMenuItem(
+                title: "每 \(minutes) 分钟",
+                action: #selector(selectCheckInterval(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.tag = minutes
+            item.state = (minutes == checkIntervalMinutes) ? .on : .off
+            intervalSubmenu.addItem(item)
+        }
+        intervalParent.submenu = intervalSubmenu
+        menu.addItem(intervalParent)
+
+        let keepItem = NSMenuItem(
+            title: "关闭窗口时保持菜单栏后台监控",
+            action: #selector(toggleKeepInMenuBar(_:)),
+            keyEquivalent: ""
+        )
+        keepItem.target = self
+        keepItem.state = keepInMenuBarOnClose ? .on : .off
+        menu.addItem(keepItem)
+
+        menu.addItem(.separator())
+
+        let notifySettingsItem = NSMenuItem(
+            title: "打开系统通知设置…",
+            action: #selector(openNotificationSettings(_:)),
+            keyEquivalent: ""
+        )
+        notifySettingsItem.target = self
+        menu.addItem(notifySettingsItem)
+    }
+
+    private func rebuildStatusMenu() {
+        statusMenu.removeAllItems()
+
+        let headerTitle: String
+        if isSyncing {
+            headerTitle = "正在从且慢同步最新发言…"
+        } else if let error = lastSyncErrorText, !error.isEmpty {
+            headerTitle = "上次同步失败：\(error)"
+        } else if let meta = cachedMetadata {
+            let timePart = meta.updatedAt.isEmpty
+                ? "离线快照"
+                : "更新于 \(meta.updatedAt.replacingOccurrences(of: "T", with: " ").prefix(16))"
+            headerTitle = "共 \(meta.totalCount) 篇 · \(timePart)"
+        } else {
+            headerTitle = "ETF拯救世界"
+        }
+        let headerItem = NSMenuItem(title: headerTitle, action: nil, keyEquivalent: "")
+        headerItem.isEnabled = false
+        statusMenu.addItem(headerItem)
+
+        statusMenu.addItem(.separator())
+
+        let openWindowItem = NSMenuItem(
+            title: unreadChangeCount > 0 ? "打开阅读器（\(unreadChangeCount) 条更新）" : "打开阅读器窗口",
+            action: #selector(openMainWindowFromMenu(_:)),
+            keyEquivalent: ""
+        )
+        openWindowItem.target = self
+        statusMenu.addItem(openWindowItem)
+
+        let syncMenuItem = NSMenuItem(
+            title: isSyncing ? "同步中…" : "立即检查更新",
+            action: #selector(syncNow(_:)),
+            keyEquivalent: ""
+        )
+        syncMenuItem.target = self
+        syncMenuItem.isEnabled = !isSyncing
+        statusMenu.addItem(syncMenuItem)
+
+        let fullSyncMenuItem = NSMenuItem(
+            title: "完整核对归档（发现编辑/下架）",
+            action: #selector(fullSyncNow(_:)),
+            keyEquivalent: ""
+        )
+        fullSyncMenuItem.target = self
+        fullSyncMenuItem.isEnabled = !isSyncing
+        statusMenu.addItem(fullSyncMenuItem)
+
+        if !recentChanges.isEmpty {
+            statusMenu.addItem(.separator())
+            let changesHeader = NSMenuItem(title: "最近变动", action: nil, keyEquivalent: "")
+            changesHeader.isEnabled = false
+            statusMenu.addItem(changesHeader)
+            for change in recentChanges.prefix(5) {
+                let title = "[\(change.kind.rawValue)] \(truncateMenuTitle(change.title))"
+                let item = NSMenuItem(title: title, action: #selector(openPostFromMenu(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = change.postId
+                statusMenu.addItem(item)
+            }
+        }
+
+        if let recent = cachedMetadata?.recentPosts, !recent.isEmpty {
+            statusMenu.addItem(.separator())
+            let recentHeader = NSMenuItem(title: "最新发言", action: nil, keyEquivalent: "")
+            recentHeader.isEnabled = false
+            statusMenu.addItem(recentHeader)
+            for post in recent.prefix(5) {
+                let prefix = post.isUnavailable ? "[已不可见] " : ""
+                let item = NSMenuItem(
+                    title: "\(prefix)\(truncateMenuTitle(post.title))",
+                    action: #selector(openPostFromMenu(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = post.id
+                statusMenu.addItem(item)
+            }
+        }
+
+        statusMenu.addItem(.separator())
+        let prefsParent = NSMenuItem(title: "后台监控设置", action: nil, keyEquivalent: "")
+        let prefsSub = NSMenu(title: "后台监控设置")
+        populateSyncPreferencesMenu(prefsSub)
+        prefsParent.submenu = prefsSub
+        statusMenu.addItem(prefsParent)
+
+        statusMenu.addItem(.separator())
+        let quitItem = NSMenuItem(
+            title: "退出 ETF拯救世界",
+            action: #selector(NSApplication.terminate(_:)),
+            keyEquivalent: "q"
+        )
+        statusMenu.addItem(quitItem)
+    }
+
+    private func refreshMenus() {
+        if let menu = syncPreferencesMenu {
+            populateSyncPreferencesMenu(menu)
+        }
+        rebuildStatusMenu()
+    }
+
+    private func truncateMenuTitle(_ text: String, maxLength: Int = 28) -> String {
+        if text.count <= maxLength { return text }
+        return String(text.prefix(maxLength)) + "…"
+    }
+
+    // MARK: - Sync Engine Coordination
+
+    private func rescheduleBackgroundSync() {
+        backgroundSyncTimer?.invalidate()
+        backgroundSyncTimer = nil
+        guard autoCheckEnabled else { return }
+        let interval = TimeInterval(checkIntervalMinutes * 60)
+        backgroundSyncTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            self?.performSync(forceFullScan: false, initiatedByUser: false)
+        }
+    }
+
+    private func performSync(forceFullScan: Bool, initiatedByUser: Bool) {
+        guard !isSyncing else { return }
+        isSyncing = true
+        lastSyncErrorText = nil
+        refreshButton?.isEnabled = false
+        window.subtitle = forceFullScan ? "正在完整核对全部归档…" : "正在从且慢同步最新发言…"
+        rebuildStatusMenu()
+
+        syncQueue.async { [weak self] in
+            guard let self else { return }
+            do {
+                let result = try self.archiveStore.sync(forceFullScan: forceFullScan)
+                let metadata = try? self.archiveStore.readMetadata()
+                DispatchQueue.main.async {
+                    self.isSyncing = false
+                    self.refreshButton?.isEnabled = true
+                    self.cachedMetadata = metadata
+                    self.lastSyncStatusText = result.summary
+                    self.lastSyncErrorText = nil
+                    self.defaults.set(Date().timeIntervalSince1970, forKey: PreferenceKey.lastSyncTimestamp)
+
+                    if result.hasChanges && !result.firstSync {
+                        self.recentChanges = Array((result.changes + self.recentChanges).prefix(10))
+                        self.sendUpdateNotification(for: result)
+                        if initiatedByUser {
+                            self.reloadWebViewData(preservePosition: true, targetPostId: nil)
+                        } else {
+                            self.hasPendingUnloadedUpdate = true
+                            self.unreadChangeCount += result.addedCount + result.changedCount + result.unavailableCount
+                            self.updateStatusBarBadge()
+                            if self.window.isVisible {
+                                let bannerText = "\(result.summary)，点击载入最新内容"
+                                self.showWebViewBanner(bannerText)
+                            }
+                        }
+                    } else if initiatedByUser || result.firstSync {
+                        self.reloadWebViewData(preservePosition: true, targetPostId: nil)
+                    }
+
+                    self.updateWindowSubtitle()
+                    self.rebuildStatusMenu()
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.isSyncing = false
+                    self.refreshButton?.isEnabled = true
+                    self.lastSyncErrorText = error.localizedDescription
+                    self.updateWindowSubtitle()
+                    self.rebuildStatusMenu()
+                }
+            }
+        }
+    }
+
+    private func refreshMetadataAndStatus() {
+        cachedMetadata = try? archiveStore.readMetadata()
+        updateWindowSubtitle()
+        rebuildStatusMenu()
+    }
+
+    private func updateWindowSubtitle() {
+        if isSyncing {
+            return
+        }
+        if let error = lastSyncErrorText, !error.isEmpty {
+            window.subtitle = "同步失败：\(error)"
+            return
+        }
+        if let status = lastSyncStatusText, !status.isEmpty {
+            window.subtitle = status
+            return
+        }
+        if let meta = cachedMetadata {
+            let sourceText = meta.baselineComplete ? "已同步" : "初始快照"
+            let timeText = meta.updatedAt.isEmpty
+                ? ""
+                : " · \(meta.updatedAt.replacingOccurrences(of: "T", with: " ").prefix(16))"
+            window.subtitle = "共 \(meta.totalCount) 篇 · \(sourceText)\(timeText)"
+        } else {
+            window.subtitle = ""
+        }
+    }
+
+    private func reloadWebViewData(preservePosition: Bool, targetPostId: String?) {
+        hasPendingUnloadedUpdate = false
+        unreadChangeCount = 0
+        updateStatusBarBadge()
+        var options: [String: Any] = ["preservePosition": preservePosition]
+        if let postId = targetPostId, !postId.isEmpty {
+            options["targetPostId"] = postId
+        }
+        if let data = try? JSONSerialization.data(withJSONObject: options),
+           let json = String(data: data, encoding: .utf8) {
+            webView.evaluateJavaScript("window.reloadArchiveData && window.reloadArchiveData(\(json));")
+        }
+    }
+
+    private func showWebViewBanner(_ text: String) {
+        guard let quoted = encodeJSString(text) else { return }
+        webView.evaluateJavaScript("window.showUpdateBanner && window.showUpdateBanner(\(quoted));")
+    }
+
+    private func showMainWindow(jumpingToPostId postId: String? = nil) {
+        if !window.isVisible {
+            window.makeKeyAndOrderFront(nil)
+        } else {
+            window.orderFrontRegardless()
+        }
+        NSApp.activate(ignoringOtherApps: true)
+
+        if hasPendingUnloadedUpdate {
+            reloadWebViewData(preservePosition: postId == nil, targetPostId: postId)
+            return
+        }
+
+        unreadChangeCount = 0
+        updateStatusBarBadge()
+        rebuildStatusMenu()
+
+        if let postId, !postId.isEmpty {
+            scrollToPostInWebView(postId)
+        }
+    }
+
+    private func scrollToPostInWebView(_ postId: String) {
+        guard let quoted = encodeJSString(postId) else { return }
+        let js = """
+        (function(){
+          const go = () => { window.scrollToPost && window.scrollToPost(\(quoted)); };
+          if (window.readerReady) go();
+          else window.addEventListener('reader-ready', go, { once: true });
+        })();
+        """
+        webView.evaluateJavaScript(js)
     }
 
     // MARK: - Actions
 
-    @objc func reloadArchive(_ sender: Any?) {
-        captureReadingState { [weak self] state in
-            guard let self else { return }
-            self.pendingRestoreState = (state.scrollY, state.postId, self.currentSearchQuery.isEmpty ? nil : self.currentSearchQuery)
-            self.hasDetectedFileUpdate = false
-            self.loadArchive()
+    @objc func syncNow(_ sender: Any?) {
+        performSync(forceFullScan: false, initiatedByUser: true)
+    }
+
+    @objc func fullSyncNow(_ sender: Any?) {
+        performSync(forceFullScan: true, initiatedByUser: true)
+    }
+
+    @objc func toggleAutoCheck(_ sender: Any?) {
+        autoCheckEnabled.toggle()
+    }
+
+    @objc func selectCheckInterval(_ sender: NSMenuItem) {
+        let minutes = sender.tag
+        if supportedIntervals.contains(minutes) {
+            checkIntervalMinutes = minutes
         }
     }
 
-    @objc func revealArchiveInFinder(_ sender: Any?) {
-        guard let url = currentArchiveURL ?? latestArchiveURL() ?? Bundle.main.url(forResource: "qieman-post-details", withExtension: "html") else {
-            NSSound.beep()
-            return
+    @objc func toggleKeepInMenuBar(_ sender: Any?) {
+        keepInMenuBarOnClose.toggle()
+    }
+
+    @objc func openNotificationSettings(_ sender: Any?) {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
+            NSWorkspace.shared.open(url)
         }
-        NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
+    @objc func openMainWindowFromMenu(_ sender: Any?) {
+        showMainWindow()
+    }
+
+    @objc func openPostFromMenu(_ sender: NSMenuItem) {
+        let postId = sender.representedObject as? String
+        showMainWindow(jumpingToPostId: postId)
+    }
+
+    @objc func revealArchiveInFinder(_ sender: Any?) {
+        let dirURL = archiveStore.storageDirectoryURL
+        if FileManager.default.fileExists(atPath: archiveStore.storageURL.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([archiveStore.storageURL])
+        } else if let meta = cachedMetadata, FileManager.default.fileExists(atPath: meta.storageURL.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([meta.storageURL])
+        } else {
+            try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+            NSWorkspace.shared.open(dirURL)
+        }
     }
 
     @objc func printDocument(_ sender: Any?) {
@@ -369,24 +897,20 @@ final class BrowserPageApp: NSObject, NSApplicationDelegate {
     }
 
     @objc func showAbout(_ sender: Any?) {
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.1"
-        let sourceText: String
-        if let url = currentArchiveURL {
-            sourceText = isUsingLiveArchive ? "实时目录：\(url.path)" : "应用内离线快照"
-        } else {
-            sourceText = "未加载"
-        }
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.2"
+        let countText = cachedMetadata.map { "\($0.totalCount) 篇" } ?? "未知"
         let alert = NSAlert()
         alert.messageText = "ETF拯救世界（macOS \(version)）"
         alert.informativeText = """
-        当前数据源：\(sourceText)
+        独立直连同步版 · 当前归档 \(countText)
+        存储路径：\(archiveStore.storageURL.path)
+        后台监控：\(autoCheckEnabled ? "开启（每 \(checkIntervalMinutes) 分钟）" : "已关闭")
 
         常用快捷键：
+        • ⌘R 立即同步最新发言（⌥⌘R 完整核对编辑与下架）
         • ⌘F 全文搜索（⌘G / ⇧⌘G 跳转匹配）
-        • ⌥⌘S 切换目录侧边栏
-        • ⌥⌘T 切换深浅外观
-        • ⌘+ / ⌘- / ⌘0 调节字号
-        • ⌘R 刷新最新发言并保持当前阅读位置
+        • ⌥⌘S 切换目录侧边栏 · ⌥⌘T 切换外观
+        • ⌘+ / ⌘- / ⌘0 调节字号 · ⌘P 打印或导出 PDF
         """
         alert.addButton(withTitle: "好的")
         alert.runModal()
@@ -453,74 +977,7 @@ final class BrowserPageApp: NSObject, NSApplicationDelegate {
         webView.evaluateJavaScript("window.scrollTo({ top: 0, behavior: 'smooth' });")
     }
 
-    // MARK: - Archive Loading & File Monitoring
-
-    private func loadArchive() {
-        let liveURL = latestArchiveURL()
-        isUsingLiveArchive = liveURL != nil
-        guard let archiveURL = liveURL ?? Bundle.main.url(forResource: "qieman-post-details", withExtension: "html") else {
-            showMissingArchiveAlert()
-            return
-        }
-        currentArchiveURL = archiveURL
-        loadedFileModificationDate = modificationDate(for: archiveURL)
-        updateWindowSubtitle()
-        webView.loadFileURL(archiveURL, allowingReadAccessTo: archiveURL.deletingLastPathComponent())
-    }
-
-    private func latestArchiveURL() -> URL? {
-        let repositoryDirectory = Bundle.main.bundleURL
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-        let archiveURL = repositoryDirectory.appendingPathComponent("output/qieman-post-details.html")
-        return FileManager.default.fileExists(atPath: archiveURL.path) ? archiveURL : nil
-    }
-
-    private func modificationDate(for url: URL) -> Date? {
-        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
-        return attributes?[.modificationDate] as? Date
-    }
-
-    private func updateWindowSubtitle() {
-        guard let url = currentArchiveURL else {
-            window.subtitle = ""
-            return
-        }
-        let sourceLabel = isUsingLiveArchive ? "实时目录" : "离线快照"
-        if let modDate = modificationDate(for: url) {
-            let formatter = DateFormatter()
-            formatter.locale = Locale(identifier: "zh_CN")
-            formatter.dateFormat = "MM-dd HH:mm"
-            let timeText = formatter.string(from: modDate)
-            window.subtitle = hasDetectedFileUpdate
-                ? "\(sourceLabel) · 有新发言可刷新（⌘R）"
-                : "\(sourceLabel) · 更新于 \(timeText)"
-        } else {
-            window.subtitle = sourceLabel
-        }
-    }
-
-    private func startFileMonitor() {
-        fileCheckTimer?.invalidate()
-        fileCheckTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
-            self?.checkArchiveFileUpdated()
-        }
-    }
-
-    private func checkArchiveFileUpdated() {
-        guard isUsingLiveArchive, let url = currentArchiveURL, let previousDate = loadedFileModificationDate else {
-            return
-        }
-        guard let latestDate = modificationDate(for: url), latestDate > previousDate else {
-            return
-        }
-        if !hasDetectedFileUpdate {
-            hasDetectedFileUpdate = true
-            updateWindowSubtitle()
-            webView.evaluateJavaScript("window.showUpdateBanner && window.showUpdateBanner();")
-        }
-    }
+    // MARK: - Helpers
 
     private func setPageZoom(_ zoom: CGFloat) {
         let rounded = (zoom * 10).rounded() / 10
@@ -584,41 +1041,95 @@ final class BrowserPageApp: NSObject, NSApplicationDelegate {
 
     private func runSearchInWebView(_ query: String, jumpToFirst: Bool = false) {
         currentSearchQuery = query
-        guard let data = try? JSONSerialization.data(withJSONObject: [query]),
-              let arrayJSON = String(data: data, encoding: .utf8),
-              arrayJSON.count >= 2 else { return }
-        let quoted = String(arrayJSON.dropFirst().dropLast())
+        guard let quoted = encodeJSString(query) else { return }
         let js = "window.readerSearch && window.readerSearch(\(quoted), { jump: \(jumpToFirst ? "true" : "false"), fromNative: true });"
         webView.evaluateJavaScript(js)
     }
 
-    private func captureReadingState(completion: @escaping ((scrollY: Double, postId: String?)) -> Void) {
-        webView.evaluateJavaScript("window.getReaderState ? window.getReaderState() : { scrollY: window.scrollY || 0 }") { [weak self] result, _ in
-            var scrollY = 0.0
-            var postId: String?
-            if let dict = result as? [String: Any] {
-                if let y = dict["scrollY"] as? Double {
-                    scrollY = y
-                } else if let y = dict["scrollY"] as? Int {
-                    scrollY = Double(y)
-                }
-                if let id = dict["postId"] as? String, !id.isEmpty {
-                    postId = id
-                }
-            }
-            self?.defaults.set(scrollY, forKey: PreferenceKey.scrollY)
-            self?.defaults.set(postId ?? "", forKey: PreferenceKey.currentPostId)
-            completion((scrollY, postId))
+    private func encodeJSString(_ value: String) -> String? {
+        guard let data = try? JSONSerialization.data(withJSONObject: [value]),
+              let arrayJSON = String(data: data, encoding: .utf8),
+              arrayJSON.count >= 2 else { return nil }
+        return String(arrayJSON.dropFirst().dropLast())
+    }
+}
+
+// MARK: - WKURLSchemeHandler
+
+extension BrowserPageApp: WKURLSchemeHandler {
+    func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
+        guard let url = urlSchemeTask.request.url,
+              url.scheme == ReaderScheme.scheme,
+              url.host == "app" else {
+            respond(task: urlSchemeTask, url: urlSchemeTask.request.url ?? ReaderScheme.indexURL, status: 404, mimeType: "text/plain", data: Data())
+            return
         }
+
+        let path = url.path
+        if path == "/archive.json" {
+            do {
+                let data = try archiveStore.readRawData()
+                respond(task: urlSchemeTask, url: url, status: 200, mimeType: "application/json; charset=utf-8", data: data)
+            } catch {
+                let errData = (error.localizedDescription).data(using: .utf8) ?? Data()
+                respond(task: urlSchemeTask, url: url, status: 500, mimeType: "text/plain; charset=utf-8", data: errData)
+            }
+            return
+        }
+
+        let allowedAssets: [String: (name: String, ext: String, mime: String)] = [
+            "/index.html": ("index", "html", "text/html; charset=utf-8"),
+            "/reader.css": ("reader", "css", "text/css; charset=utf-8"),
+            "/mac.css": ("mac", "css", "text/css; charset=utf-8"),
+            "/reader.js": ("reader", "js", "text/javascript; charset=utf-8")
+        ]
+
+        guard let asset = allowedAssets[path],
+              let fileURL = Bundle.main.url(forResource: asset.name, withExtension: asset.ext),
+              let data = try? Data(contentsOf: fileURL) else {
+            respond(task: urlSchemeTask, url: url, status: 404, mimeType: "text/plain; charset=utf-8", data: Data())
+            return
+        }
+
+        respond(task: urlSchemeTask, url: url, status: 200, mimeType: asset.mime, data: data)
     }
 
-    private func showMissingArchiveAlert() {
-        let alert = NSAlert()
-        alert.messageText = "未找到离线发言数据"
-        alert.informativeText = "请重新运行 build_app.sh，将最新抓取结果打包到应用中。"
-        alert.addButton(withTitle: "退出")
-        alert.runModal()
-        NSApp.terminate(nil)
+    func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {}
+
+    private func respond(task: WKURLSchemeTask, url: URL, status: Int, mimeType: String, data: Data) {
+        let headers = [
+            "Content-Type": mimeType,
+            "Content-Length": String(data.count),
+            "Cache-Control": "no-store"
+        ]
+        let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
+        task.didReceive(response)
+        task.didReceive(data)
+        task.didFinish()
+    }
+}
+
+// MARK: - UNUserNotificationCenterDelegate
+
+extension BrowserPageApp: UNUserNotificationCenterDelegate {
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .sound])
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        let postId = response.notification.request.content.userInfo["postId"] as? String
+        DispatchQueue.main.async { [weak self] in
+            self?.showMainWindow(jumpingToPostId: postId)
+            completionHandler()
+        }
     }
 }
 
@@ -740,14 +1251,15 @@ extension BrowserPageApp: NSToolbarDelegate {
         case .refresh:
             let item = NSToolbarItem(itemIdentifier: itemIdentifier)
             let button = NSButton(
-                image: NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "刷新最新发言")!,
+                image: NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "同步最新发言")!,
                 target: self,
-                action: #selector(reloadArchive(_:))
+                action: #selector(syncNow(_:))
             )
             button.bezelStyle = .texturedRounded
-            button.toolTip = "刷新最新发言（⌘R）"
+            button.toolTip = "从且慢同步最新发言（⌘R）"
             item.view = button
-            item.label = "刷新"
+            item.label = "同步"
+            refreshButton = button
             return item
 
         default:
@@ -806,7 +1318,7 @@ extension BrowserPageApp: WKNavigationDelegate, WKUIDelegate {
             decisionHandler(.allow)
             return
         }
-        if url.isFileURL {
+        if url.scheme == ReaderScheme.scheme {
             decisionHandler(.allow)
             return
         }
@@ -841,7 +1353,11 @@ extension BrowserPageApp: WKNavigationDelegate, WKUIDelegate {
                 self?.applyWindowAppearance(mode)
             }
         }
-        if let restore = pendingRestoreState {
+        if let targetId = pendingTargetPostId {
+            pendingTargetPostId = nil
+            pendingRestoreState = nil
+            scrollToPostInWebView(targetId)
+        } else if let restore = pendingRestoreState {
             pendingRestoreState = nil
             var payload: [String: Any] = ["scrollY": restore.scrollY]
             if let postId = restore.postId, !postId.isEmpty {
@@ -850,10 +1366,6 @@ extension BrowserPageApp: WKNavigationDelegate, WKUIDelegate {
             if let data = try? JSONSerialization.data(withJSONObject: payload),
                let json = String(data: data, encoding: .utf8) {
                 webView.evaluateJavaScript("window.restoreReaderState && window.restoreReaderState(\(json));")
-            }
-            if let query = restore.searchQuery, !query.isEmpty {
-                searchToolbarItem?.searchField.stringValue = query
-                runSearchInWebView(query, jumpToFirst: false)
             }
         }
     }
@@ -887,8 +1399,11 @@ extension BrowserPageApp: WKScriptMessageHandler {
             if let postId = body["postId"] as? String {
                 defaults.set(postId, forKey: PreferenceKey.currentPostId)
             }
-        case "reload":
-            reloadArchive(nil)
+        case "bannerReloaded":
+            hasPendingUnloadedUpdate = false
+            unreadChangeCount = 0
+            updateStatusBarBadge()
+            rebuildStatusMenu()
         default:
             break
         }
@@ -898,9 +1413,19 @@ extension BrowserPageApp: WKScriptMessageHandler {
 // MARK: - NSWindowDelegate
 
 extension BrowserPageApp: NSWindowDelegate {
-    func windowWillClose(_ notification: Notification) {
-        fileCheckTimer?.invalidate()
-        searchDebounceTimer?.invalidate()
-        webView.configuration.userContentController.removeScriptMessageHandler(forName: "reader")
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if keepInMenuBarOnClose && !isQuitting {
+            sender.orderOut(nil)
+            return false
+        }
+        return true
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        if unreadChangeCount > 0 && !hasPendingUnloadedUpdate {
+            unreadChangeCount = 0
+            updateStatusBarBadge()
+            rebuildStatusMenu()
+        }
     }
 }
