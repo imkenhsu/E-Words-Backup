@@ -1,6 +1,7 @@
 package com.zefeng.eword;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.util.AtomicFile;
 
 import org.json.JSONArray;
@@ -18,8 +19,11 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Date;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Locale;
 
 /** The Python archive format, kept atomically in app-private storage. */
@@ -27,6 +31,8 @@ public final class ArchiveStore {
     private static final String AUTHOR = "ETF拯救世界";
     private static final String BASELINE = "androidSyncBaselineComplete";
     private static final String FULL_SCAN_AT = "androidLastFullScanAt";
+    private static final String PREF_RECENT_CHANGES = "recentChanges";
+    private static final int MAX_RECENT_CHANGES = 10;
     private static final int FULL_PAGE_SIZE = 100;
     private static final int INCREMENTAL_PAGE_SIZE = 10;
     private static final long FULL_SCAN_INTERVAL_MS = 24 * 60 * 60_000L;
@@ -57,12 +63,16 @@ public final class ArchiveStore {
         }
     }
 
-    public synchronized Result sync() throws Exception {
+    public Result sync() throws Exception {
+        return sync(false);
+    }
+
+    public Result sync(boolean forceFullScan) throws Exception {
         synchronized (LOCK) {
             checkInterrupted();
             JSONObject archive = read();
             JSONObject current = new JSONObject();
-            boolean fullScan = needsFullScan(archive);
+            boolean fullScan = forceFullScan || needsFullScan(archive);
             int pageSize = fullScan ? FULL_PAGE_SIZE : INCREMENTAL_PAGE_SIZE;
             boolean complete = false;
             int responseBytes = 0;
@@ -118,6 +128,40 @@ public final class ArchiveStore {
         }
     }
 
+    public static void recordRecentChanges(Context context, Result result) {
+        if (result == null || result.firstSync || !result.hasChanges() || result.changes.isEmpty()) return;
+        SharedPreferences prefs = context.getApplicationContext().getSharedPreferences("reader", Context.MODE_PRIVATE);
+        List<ChangeItem> merged = new ArrayList<>(result.changes);
+        merged.addAll(readRecentChanges(context));
+        if (merged.size() > MAX_RECENT_CHANGES) {
+            merged = merged.subList(0, MAX_RECENT_CHANGES);
+        }
+        JSONArray array = new JSONArray();
+        for (ChangeItem item : merged) {
+            try {
+                array.put(item.toJson());
+            } catch (JSONException ignored) { /* Skip malformed item. */ }
+        }
+        prefs.edit().putString(PREF_RECENT_CHANGES, array.toString()).apply();
+    }
+
+    public static List<ChangeItem> readRecentChanges(Context context) {
+        SharedPreferences prefs = context.getApplicationContext().getSharedPreferences("reader", Context.MODE_PRIVATE);
+        String raw = prefs.getString(PREF_RECENT_CHANGES, "");
+        if (raw == null || raw.isEmpty()) return Collections.emptyList();
+        List<ChangeItem> items = new ArrayList<>();
+        try {
+            JSONArray array = new JSONArray(raw);
+            for (int i = 0; i < array.length() && items.size() < MAX_RECENT_CHANGES; i++) {
+                ChangeItem item = ChangeItem.fromJson(array.optJSONObject(i));
+                if (item != null) items.add(item);
+            }
+        } catch (JSONException ignored) {
+            return Collections.emptyList();
+        }
+        return items;
+    }
+
     private static boolean needsFullScan(JSONObject archive) {
         if (!archive.optBoolean(BASELINE, false)) return true;
         long lastFullScan = archive.optLong(FULL_SCAN_AT, 0);
@@ -133,7 +177,7 @@ public final class ArchiveStore {
         connection.setReadTimeout(15000);
         connection.setInstanceFollowRedirects(false);
         connection.setRequestProperty("Accept", "application/json, text/plain, */*");
-        connection.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android) ETFArchive/1.0");
+        connection.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android) ETFArchive/1.2");
         connection.setRequestProperty("Referer", "https://qieman.com/content/user-space?spaceUserId=793413&tabKey=content");
         try {
             checkInterrupted();
@@ -199,6 +243,42 @@ public final class ArchiveStore {
         return value == null || value == JSONObject.NULL || value instanceof String;
     }
 
+    private static String cleanString(Object value) {
+        if (!(value instanceof String)) return "";
+        return ((String) value).replace("\r", "").trim();
+    }
+
+    static String extractPostTitle(JSONObject post, String fallbackId) {
+        if (post == null) return "帖子 " + fallbackId;
+        String title = cleanString(post.opt("title"));
+        if (!title.isEmpty()) return title;
+        JSONObject content = post.optJSONObject("content");
+        if (content != null) {
+            String contentTitle = cleanString(content.opt("title"));
+            if (!contentTitle.isEmpty()) return contentTitle;
+            JSONArray blocks = content.optJSONArray("contents");
+            if (blocks != null) {
+                for (int i = 0; i < blocks.length(); i++) {
+                    JSONObject block = blocks.optJSONObject(i);
+                    if (block == null) continue;
+                    String detail = cleanString(block.opt("detail"));
+                    if (!detail.isEmpty()) {
+                        int newline = detail.indexOf('\n');
+                        String first = (newline >= 0 ? detail.substring(0, newline) : detail).trim();
+                        if (!first.isEmpty()) {
+                            return first.length() > 40 ? first.substring(0, 40) + "..." : first;
+                        }
+                    }
+                }
+            }
+        }
+        String rich = cleanString(post.opt("richContent")).replaceAll("<[^>]+>", " ").trim();
+        if (!rich.isEmpty()) {
+            return rich.length() > 40 ? rich.substring(0, 40) + "..." : rich;
+        }
+        return "帖子 " + fallbackId;
+    }
+
     private static void validateArchive(JSONObject archive) throws IOException, JSONException {
         if (archive.optInt("schemaVersion") != 1 || !AUTHOR.equals(archive.optString("author"))) {
             throw new IOException("存档版本或作者不匹配");
@@ -244,18 +324,25 @@ public final class ArchiveStore {
         JSONObject savedPosts = archive.getJSONObject("posts");
         int added = 0, changed = 0, unavailable = 0;
         String addedTarget = "", changedTarget = "", unavailableTarget = "";
+        String addedTitle = "", changedTitle = "", unavailableTitle = "";
+        List<ChangeItem> changes = new ArrayList<>();
         ids = currentPosts.keys();
         while (ids.hasNext()) {
             String id = ids.next();
             JSONObject post = new JSONObject(currentPosts.getJSONObject(id).toString());
             JSONObject snapshot = snapshot(post);
+            String title = extractPostTitle(post, id);
             JSONObject record = savedPosts.optJSONObject(id);
             if (record == null) {
                 record = new JSONObject().put("firstSeenAt", observedAt)
                         .put("contentVersions", new JSONArray().put(new JSONObject().put("observedAt", observedAt).put("content", snapshot)));
                 savedPosts.put(id, record);
                 added++;
-                if (addedTarget.isEmpty()) addedTarget = id;
+                if (addedTarget.isEmpty()) {
+                    addedTarget = id;
+                    addedTitle = title;
+                }
+                changes.add(new ChangeItem(id, title, ChangeItem.KIND_ADDED, observedAt));
             } else {
                 JSONArray versions = record.optJSONArray("contentVersions");
                 if (versions == null || versions.length() == 0) {
@@ -267,7 +354,11 @@ public final class ArchiveStore {
                 if (edited) versions.put(new JSONObject().put("observedAt", observedAt).put("content", snapshot));
                 if (edited || !record.getJSONObject("post").optString("modified", "").equals(post.optString("modified", ""))) {
                     changed++;
-                    if (changedTarget.isEmpty()) changedTarget = id;
+                    if (changedTarget.isEmpty()) {
+                        changedTarget = id;
+                        changedTitle = title;
+                    }
+                    changes.add(new ChangeItem(id, title, ChangeItem.KIND_CHANGED, observedAt));
                 }
             }
             record.put("post", post).put("lastSeenAt", observedAt).put("visibility", "active")
@@ -284,14 +375,21 @@ public final class ArchiveStore {
                 if (missing >= 2 && !record.optString("visibility").equals("unavailable")) {
                     record.put("visibility", "unavailable").put("unavailableAt", observedAt);
                     unavailable++;
-                    if (unavailableTarget.isEmpty()) unavailableTarget = id;
+                    String title = extractPostTitle(record.optJSONObject("post"), id);
+                    if (unavailableTarget.isEmpty()) {
+                        unavailableTarget = id;
+                        unavailableTitle = title;
+                    }
+                    changes.add(new ChangeItem(id, title, ChangeItem.KIND_UNAVAILABLE, observedAt));
                 }
             }
         }
         archive.put("updatedAt", observedAt).put(BASELINE, true);
         if (fullScan) archive.put("lastScanVisibleCount", currentPosts.length());
         String target = !addedTarget.isEmpty() ? addedTarget : !changedTarget.isEmpty() ? changedTarget : unavailableTarget;
-        return new Result(archive, added, changed, unavailable, firstSync, target, savedPosts.length());
+        String targetTitle = !addedTarget.isEmpty() ? addedTitle : !changedTarget.isEmpty() ? changedTitle : unavailableTitle;
+        return new Result(archive, added, changed, unavailable, firstSync, fullScan, target, targetTitle,
+                observedAt, savedPosts.length(), changes);
     }
 
     private static JSONObject snapshot(JSONObject post) throws JSONException {
@@ -327,27 +425,86 @@ public final class ArchiveStore {
         if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException("同步已取消");
     }
 
+    public static final class ChangeItem {
+        public static final String KIND_ADDED = "新增";
+        public static final String KIND_CHANGED = "更新";
+        public static final String KIND_UNAVAILABLE = "已不可见";
+
+        public final String postId;
+        public final String title;
+        public final String kind;
+        public final String observedAt;
+
+        public ChangeItem(String postId, String title, String kind, String observedAt) {
+            this.postId = postId == null ? "" : postId;
+            this.title = title == null ? "" : title;
+            this.kind = kind == null ? KIND_CHANGED : kind;
+            this.observedAt = observedAt == null ? "" : observedAt;
+        }
+
+        public JSONObject toJson() throws JSONException {
+            return new JSONObject()
+                    .put("postId", postId)
+                    .put("title", title)
+                    .put("kind", kind)
+                    .put("observedAt", observedAt);
+        }
+
+        public static ChangeItem fromJson(JSONObject obj) {
+            if (obj == null) return null;
+            String id = obj.optString("postId", "");
+            if (id.isEmpty()) return null;
+            return new ChangeItem(id, obj.optString("title", "帖子 " + id),
+                    obj.optString("kind", KIND_CHANGED), obj.optString("observedAt", ""));
+        }
+    }
+
     public static final class Result {
         public final JSONObject archive;
         public final int newCount, changedCount, unavailableCount, total;
         public final boolean firstSync;
+        public final boolean fullScan;
         public final String targetPostId;
+        public final String targetPostTitle;
+        public final String observedAt;
+        public final List<ChangeItem> changes;
 
         Result(JSONObject archive, int newCount, int changedCount, int unavailableCount,
                boolean firstSync, String targetPostId, int total) {
+            this(archive, newCount, changedCount, unavailableCount, firstSync, false,
+                    targetPostId, "", "", total, Collections.emptyList());
+        }
+
+        Result(JSONObject archive, int newCount, int changedCount, int unavailableCount,
+               boolean firstSync, boolean fullScan, String targetPostId, String targetPostTitle,
+               String observedAt, int total, List<ChangeItem> changes) {
             this.archive = archive;
             this.newCount = newCount;
             this.changedCount = changedCount;
             this.unavailableCount = unavailableCount;
             this.firstSync = firstSync;
-            this.targetPostId = targetPostId;
+            this.fullScan = fullScan;
+            this.targetPostId = targetPostId == null ? "" : targetPostId;
+            this.targetPostTitle = targetPostTitle == null ? "" : targetPostTitle;
+            this.observedAt = observedAt == null ? "" : observedAt;
             this.total = total;
+            this.changes = changes == null ? Collections.emptyList() : Collections.unmodifiableList(new ArrayList<>(changes));
+        }
+
+        public boolean hasChanges() {
+            return newCount + changedCount + unavailableCount > 0;
         }
 
         public String summary() {
             if (firstSync) return "已建立同步基线，共 " + total + " 篇；后续新增或更新会提醒";
-            if (newCount + changedCount + unavailableCount == 0) return "已是最新，共 " + total + " 篇";
-            return "新增 " + newCount + " 篇，更新 " + changedCount + " 篇，已不可见 " + unavailableCount + " 篇";
+            if (!hasChanges()) {
+                return fullScan ? "完整核对完成，已是最新（共 " + total + " 篇）" : "已是最新，共 " + total + " 篇";
+            }
+            List<String> parts = new ArrayList<>(3);
+            if (newCount > 0) parts.add("新增 " + newCount + " 篇");
+            if (changedCount > 0) parts.add("更新 " + changedCount + " 篇");
+            if (unavailableCount > 0) parts.add("已不可见 " + unavailableCount + " 篇");
+            return String.join("，", parts);
         }
     }
 }
