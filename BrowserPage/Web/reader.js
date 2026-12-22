@@ -15,9 +15,13 @@
   // MARK: - Appearance
   const root = document.documentElement;
   const systemAppearance = window.matchMedia('(prefers-color-scheme: dark)');
-  const appearanceLabels = { system: '跟随系统', dark: '深色', light: '浅色' };
+  const appearanceOrder = ['system', 'dark', 'light', 'eink'];
+  const appearanceLabels = { system: '跟随系统', dark: '深色', light: '浅色', eink: '墨水屏' };
   let appearanceMode = 'system';
-  try { appearanceMode = localStorage.getItem('qieman-appearance') || 'system'; } catch (_) {}
+  try {
+    const saved = localStorage.getItem('qieman-appearance');
+    if (saved && appearanceLabels[saved]) appearanceMode = saved;
+  } catch (_) {}
 
   function applyAppearance() {
     root.dataset.theme = appearanceMode === 'system'
@@ -32,7 +36,8 @@
   }
 
   window.cycleAppearance = () => {
-    appearanceMode = appearanceMode === 'system' ? 'dark' : appearanceMode === 'dark' ? 'light' : 'system';
+    const idx = appearanceOrder.indexOf(appearanceMode);
+    appearanceMode = appearanceOrder[(idx + 1) % appearanceOrder.length];
     try { localStorage.setItem('qieman-appearance', appearanceMode); } catch (_) {}
     applyAppearance();
   };
@@ -180,6 +185,13 @@
 
   // MARK: - Elements & Reader State
   const layoutEl = document.querySelector('.layout');
+  const sidebarEl = document.getElementById('reader-sidebar');
+  const sidebarBackdrop = document.getElementById('sidebar-backdrop');
+  const drawerOpenBtn = document.getElementById('drawer-open-btn');
+  const sidebarCloseBtn = document.getElementById('sidebar-close');
+  const tocLocateBtn = document.getElementById('toc-locate-btn');
+  const tocCollapseBtn = document.getElementById('toc-collapse-btn');
+  const tocMonthsEl = document.getElementById('toc-months');
   const toggleAllBtn = document.getElementById('toggle-all-posts');
   const searchInput = document.getElementById('toc-search');
   const searchMeta = document.getElementById('search-meta');
@@ -192,6 +204,9 @@
   const lightboxNext = document.getElementById('lightbox-next');
   const lightboxCounter = document.getElementById('lightbox-counter');
 
+  const narrowViewportMedia = window.matchMedia('(max-width: 900px)');
+  const isNarrowMode = () => narrowViewportMedia.matches;
+
   let monthSections = [];
   let postLinks = [];
   let posts = [];
@@ -203,6 +218,8 @@
   let allImages = [];
   let observer = null;
   let currentActivePostId = '';
+  let lastActiveMonth = null;
+  let lastAutoOpenedMonth = null;
   let lastMatchedPostsCount = 0;
   let timelineYearGroups = new Map();
   let timelineActiveYear = '';
@@ -233,9 +250,88 @@
     updateToggleAllButton();
   }
 
+  function setMonthOpen(section, open, options = {}) {
+    if (!section) return;
+    section.classList.toggle('open', open);
+    const btn = section.querySelector('.toc-month-toggle');
+    if (btn) btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (options.manual) {
+      if (open) {
+        section.dataset.userPinned = '1';
+      } else {
+        delete section.dataset.userPinned;
+        if (lastAutoOpenedMonth === section) lastAutoOpenedMonth = null;
+      }
+    }
+    updateTocCollapseButton();
+  }
+
+  function updateTocCollapseButton() {
+    if (!tocCollapseBtn) return;
+    const anyOpen = monthSections.some((sec) => sec.style.display !== 'none' && sec.classList.contains('open'));
+    tocCollapseBtn.textContent = anyOpen ? '收起' : '展开';
+    const label = anyOpen ? '收起全部月份' : '展开当前月份';
+    tocCollapseBtn.title = label;
+    tocCollapseBtn.setAttribute('aria-label', label);
+  }
+
   function toggleMonth(button) {
-    const open = button.parentElement.classList.toggle('open');
-    button.setAttribute('aria-expanded', open ? 'true' : 'false');
+    const section = button.parentElement;
+    const nextOpen = !section.classList.contains('open');
+    setMonthOpen(section, nextOpen, { manual: true });
+  }
+
+  function scrollActiveLinkIntoToc(behavior = 'auto') {
+    if (!currentActivePostId) return;
+    const activeLink = linkByTarget.get(currentActivePostId);
+    if (!activeLink || activeLink.style.display === 'none') return;
+    const month = activeLink.closest('.toc-month');
+    if (month && !month.classList.contains('open')) {
+      setMonthOpen(month, true);
+      lastAutoOpenedMonth = month;
+    }
+    requestAnimationFrame(() => {
+      activeLink.scrollIntoView({ behavior, block: 'nearest' });
+    });
+  }
+
+  function syncSidebarPresentation() {
+    const narrow = isNarrowMode();
+    const drawerOpen = narrow && document.body.classList.contains('drawer-open');
+    const visible = narrow ? drawerOpen : !(layoutEl && layoutEl.classList.contains('sidebar-hidden'));
+    if (drawerOpenBtn) {
+      drawerOpenBtn.setAttribute('aria-expanded', drawerOpen ? 'true' : 'false');
+    }
+    if (sidebarBackdrop) {
+      sidebarBackdrop.setAttribute('aria-hidden', drawerOpen ? 'false' : 'true');
+    }
+    if (sidebarEl) {
+      if (narrow) {
+        sidebarEl.setAttribute('role', 'dialog');
+        sidebarEl.setAttribute('aria-modal', drawerOpen ? 'true' : 'false');
+        sidebarEl.setAttribute('aria-hidden', drawerOpen ? 'false' : 'true');
+      } else {
+        sidebarEl.removeAttribute('role');
+        sidebarEl.removeAttribute('aria-modal');
+        sidebarEl.setAttribute('aria-hidden', visible ? 'false' : 'true');
+      }
+    }
+    postNative({ type: 'sidebarState', visible, narrow });
+  }
+
+  function openDrawer() {
+    if (!isNarrowMode()) return false;
+    document.body.classList.add('drawer-open');
+    syncSidebarPresentation();
+    scrollActiveLinkIntoToc('auto');
+    return true;
+  }
+
+  function closeDrawer() {
+    const wasOpen = document.body.classList.contains('drawer-open');
+    document.body.classList.remove('drawer-open');
+    if (wasOpen) syncSidebarPresentation();
+    return wasOpen;
   }
 
   window.toggleAllPosts = () => {
@@ -258,10 +354,32 @@
 
   window.toggleSidebar = () => {
     if (!layoutEl) return false;
+    if (isNarrowMode()) {
+      if (document.body.classList.contains('drawer-open')) {
+        closeDrawer();
+        return false;
+      }
+      return openDrawer();
+    }
     const hidden = layoutEl.classList.toggle('sidebar-hidden');
     try { localStorage.setItem('qieman-sidebar-hidden', hidden ? '1' : '0'); } catch (_) {}
+    syncSidebarPresentation();
+    if (!hidden) scrollActiveLinkIntoToc('auto');
     return !hidden;
   };
+
+  narrowViewportMedia.addEventListener('change', (event) => {
+    document.body.classList.add('breakpoint-switching');
+    if (!event.matches) {
+      document.body.classList.remove('drawer-open');
+    }
+    syncSidebarPresentation();
+    if (sidebarEl) void sidebarEl.offsetWidth;
+    requestAnimationFrame(() => {
+      document.body.classList.remove('breakpoint-switching');
+    });
+  });
+  syncSidebarPresentation();
 
   window.showUpdateBanner = (text) => {
     const banner = document.getElementById('update-banner');
@@ -406,7 +524,7 @@
     });
   }
 
-  function setActiveLink(id) {
+  function setActiveLink(id, options = {}) {
     if (!id) return;
     currentActivePostId = id;
     postLinks.forEach((item) => item.classList.remove('active'));
@@ -414,7 +532,19 @@
     if (activeLink) {
       activeLink.classList.add('active');
       const month = activeLink.closest('.toc-month');
-      if (month) month.classList.add('open');
+      if (month) {
+        const monthChanged = month !== lastActiveMonth;
+        lastActiveMonth = month;
+        if (!activeSearchQuery.trim() && lastAutoOpenedMonth && lastAutoOpenedMonth !== month && !lastAutoOpenedMonth.dataset.userPinned) {
+          setMonthOpen(lastAutoOpenedMonth, false);
+        }
+        if ((monthChanged || options.forceOpen) && !month.classList.contains('open')) {
+          setMonthOpen(month, true);
+          lastAutoOpenedMonth = month;
+        } else if (month.classList.contains('open')) {
+          lastAutoOpenedMonth = month;
+        }
+      }
     }
     const postMonth = postMonthById.get(id);
     if (postMonth) syncTimelineActiveMonth(postMonth);
@@ -440,7 +570,7 @@
     target.classList.add('current');
     target.scrollIntoView({ behavior: 'smooth', block: 'center' });
     const parentPost = target.closest('.post');
-    if (parentPost) setActiveLink(parentPost.id);
+    if (parentPost) setActiveLink(parentPost.id, { forceOpen: true });
     updateSearchStatusUI(activeSearchQuery, matchedPostsCount);
     return true;
   }
@@ -462,16 +592,32 @@
         const targetId = link.dataset.target;
         const fullText = searchIndex.get(targetId) || '';
         const matched = !keyword || link.dataset.title.includes(keyword) || link.dataset.id.includes(keyword) || fullText.includes(keyword);
-        link.style.display = matched ? 'block' : 'none';
+        link.style.display = matched ? '' : 'none';
         if (matched) {
           monthVisible += 1;
           matchedPostIds.add(targetId);
         }
       });
       month.style.display = monthVisible ? 'block' : 'none';
-      if (keyword && monthVisible) month.classList.add('open');
+      if (keyword && monthVisible) {
+        setMonthOpen(month, true);
+      }
       visibleCount += monthVisible;
     });
+    if (!keyword && monthSections.length) {
+      const activeMonth = currentActivePostId ? linkByTarget.get(currentActivePostId)?.closest('.toc-month') : null;
+      const keepOpen = activeMonth || monthSections[0];
+      monthSections.forEach((month) => {
+        if (month !== keepOpen && !month.dataset.userPinned) {
+          setMonthOpen(month, false);
+        }
+      });
+      if (keepOpen) {
+        setMonthOpen(keepOpen, true);
+        lastAutoOpenedMonth = keepOpen;
+      }
+    }
+    updateTocCollapseButton();
 
     posts.forEach((post) => {
       const matched = !keyword || matchedPostIds.has(post.id);
@@ -520,7 +666,11 @@
   window.readerPrevHit = () => (searchHits.length ? focusHit(currentHitIndex - 1, lastMatchedPostsCount) : false);
   window.focusReaderSearch = () => {
     if (!searchInput) return;
-    if (layoutEl && layoutEl.classList.contains('sidebar-hidden')) window.toggleSidebar();
+    if (isNarrowMode()) {
+      openDrawer();
+    } else if (layoutEl && layoutEl.classList.contains('sidebar-hidden')) {
+      window.toggleSidebar();
+    }
     searchInput.focus();
     searchInput.select();
   };
@@ -530,8 +680,9 @@
     if (activeSearchQuery.trim()) runSearch('');
     const target = postById.get(postId) || document.getElementById(postId);
     if (!target) return false;
+    if (isNarrowMode()) closeDrawer();
     target.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    setActiveLink(target.id);
+    setActiveLink(target.id, { forceOpen: true });
     return true;
   };
 
@@ -733,12 +884,14 @@
     sortedMonths.forEach(([month, items], monthIdx) => {
       const anchor = month === '未知时间' ? 'month-unknown' : 'month-' + month.replace('-', '');
 
-      const section = createEl('section', monthIdx < 2 ? 'toc-month open' : 'toc-month');
+      const section = createEl('section', monthIdx < 1 ? 'toc-month open' : 'toc-month');
       section.dataset.month = month;
       const toggle = createEl('button', 'toc-month-toggle');
       toggle.type = 'button';
-      toggle.setAttribute('aria-expanded', monthIdx < 2 ? 'true' : 'false');
-      toggle.append(createEl('span', '', month), createEl('span', 'count', `${items.length} 篇`));
+      toggle.setAttribute('aria-expanded', monthIdx < 1 ? 'true' : 'false');
+      const labelSpan = createEl('span', 'toc-month-label');
+      labelSpan.append(createEl('span', 'toc-chevron'), createEl('span', '', month));
+      toggle.append(labelSpan, createEl('span', 'count', `${items.length} 篇`));
       toggle.addEventListener('click', () => toggleMonth(toggle));
       const links = createEl('div', 'toc-posts');
       section.append(toggle, links);
@@ -750,13 +903,16 @@
       contentFrag.append(heading);
 
       for (const item of items) {
-        const link = createEl('a', 'toc-post-link', item.title);
+        const link = createEl('a', 'toc-post-link');
         link.href = '#post-' + item.id;
+        link.title = item.title;
+        link.append(createEl('span', 'toc-post-text', item.title));
         link.dataset.target = 'post-' + item.id;
         link.dataset.title = item.title.toLowerCase();
         link.dataset.id = item.id.toLowerCase();
         link.addEventListener('click', () => {
-          setActiveLink(link.dataset.target);
+          setActiveLink(link.dataset.target, { forceOpen: true });
+          if (isNarrowMode()) closeDrawer();
         });
         links.append(link);
         contentFrag.append(buildArticle(item, runningIndex++));
@@ -767,11 +923,14 @@
     content.append(contentFrag);
 
     monthSections = Array.from(document.querySelectorAll('.toc-month'));
+    lastActiveMonth = monthSections[0] || null;
+    lastAutoOpenedMonth = monthSections[0] || null;
     postLinks = Array.from(document.querySelectorAll('.toc-post-link'));
     posts = Array.from(document.querySelectorAll('.post'));
     postById = new Map(posts.map((post) => [post.id, post]));
     linkByTarget = new Map(postLinks.map((link) => [link.dataset.target, link]));
     contentMonthSections = Array.from(document.querySelectorAll('.month-section'));
+    updateTocCollapseButton();
 
     searchIndex = new Map();
     posts.forEach((post) => {
@@ -839,6 +998,35 @@
   };
 
   // MARK: - Static Event Bindings
+  drawerOpenBtn?.addEventListener('click', openDrawer);
+  sidebarCloseBtn?.addEventListener('click', closeDrawer);
+  sidebarBackdrop?.addEventListener('click', closeDrawer);
+  sidebarBackdrop?.addEventListener('wheel', (event) => {
+    event.preventDefault();
+  }, { passive: false });
+  tocLocateBtn?.addEventListener('click', () => {
+    scrollActiveLinkIntoToc('smooth');
+  });
+  tocCollapseBtn?.addEventListener('click', () => {
+    const anyOpen = monthSections.some((sec) => sec.style.display !== 'none' && sec.classList.contains('open'));
+    if (anyOpen) {
+      monthSections.forEach((sec) => {
+        delete sec.dataset.userPinned;
+        setMonthOpen(sec, false);
+      });
+      lastAutoOpenedMonth = null;
+      if (tocMonthsEl) tocMonthsEl.scrollTo({ top: 0, behavior: 'smooth' });
+    } else {
+      const targetMonth = (currentActivePostId && linkByTarget.get(currentActivePostId)?.closest('.toc-month'))
+        || monthSections.find((sec) => sec.style.display !== 'none');
+      if (targetMonth) {
+        setMonthOpen(targetMonth, true);
+        lastAutoOpenedMonth = targetMonth;
+        scrollActiveLinkIntoToc('smooth');
+      }
+    }
+    updateTocCollapseButton();
+  });
   document.getElementById('appearance-toggle')?.addEventListener('click', window.cycleAppearance);
   document.getElementById('toggle-all-posts')?.addEventListener('click', window.toggleAllPosts);
   document.getElementById('search-prev-btn')?.addEventListener('click', window.readerPrevHit);
@@ -862,8 +1050,15 @@
         if (event.shiftKey) window.readerPrevHit();
         else window.readerNextHit();
       } else if (event.key === 'Escape') {
-        searchInput.value = '';
-        runSearch('', { fromInput: true });
+        if (searchInput.value) {
+          event.stopPropagation();
+          searchInput.value = '';
+          runSearch('', { fromInput: true });
+        } else if (isNarrowMode() && document.body.classList.contains('drawer-open')) {
+          event.stopPropagation();
+          searchInput.blur();
+          closeDrawer();
+        }
       }
     });
   }
@@ -886,10 +1081,16 @@
   });
 
   document.addEventListener('keydown', (event) => {
-    if (!lightbox.classList.contains('show')) return;
-    if (event.key === 'Escape') closeLightbox();
-    else if (event.key === 'ArrowLeft') { event.preventDefault(); stepLightbox(-1); }
-    else if (event.key === 'ArrowRight') { event.preventDefault(); stepLightbox(1); }
+    if (lightbox.classList.contains('show')) {
+      if (event.key === 'Escape') closeLightbox();
+      else if (event.key === 'ArrowLeft') { event.preventDefault(); stepLightbox(-1); }
+      else if (event.key === 'ArrowRight') { event.preventDefault(); stepLightbox(1); }
+      return;
+    }
+    if (event.key === 'Escape' && isNarrowMode() && document.body.classList.contains('drawer-open')) {
+      event.preventDefault();
+      closeDrawer();
+    }
   });
 
   // Initial load

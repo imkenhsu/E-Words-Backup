@@ -202,13 +202,19 @@ struct BrowserPageMain {
         viewMenu.addItem(toggleAllPostsItem)
 
         let appearanceItem = NSMenuItem(
-            title: "切换外观（跟随系统 / 深色 / 浅色）",
+            title: "切换外观（跟随系统 / 深色 / 浅色 / 墨水屏）",
             action: #selector(BrowserPageApp.cycleAppearance(_:)),
             keyEquivalent: "t"
         )
         appearanceItem.keyEquivalentModifierMask = [.command, .option]
         appearanceItem.target = delegate
         viewMenu.addItem(appearanceItem)
+
+        let appearanceMenuItem = NSMenuItem(title: "外观主题", action: nil, keyEquivalent: "")
+        let appearanceSubmenu = NSMenu(title: "外观主题")
+        delegate.configureAppearanceMenu(appearanceSubmenu)
+        appearanceMenuItem.submenu = appearanceSubmenu
+        viewMenu.addItem(appearanceMenuItem)
 
         viewMenu.addItem(.separator())
 
@@ -294,11 +300,14 @@ final class BrowserPageApp: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     private var statusMenu = NSMenu()
     private var syncPreferencesMenu: NSMenu?
+    private var viewAppearanceMenu: NSMenu?
+    private var toolbarAppearanceMenu: NSMenu?
 
+    private var sidebarToggleButton: NSButton?
     private var searchToolbarItem: NSSearchToolbarItem?
     private var searchNavControl: NSSegmentedControl?
     private var searchStatusLabel: NSTextField?
-    private var appearanceButton: NSButton?
+    private var appearanceToolbarItem: NSMenuToolbarItem?
     private var refreshButton: NSButton?
 
     private var backgroundSyncTimer: Timer?
@@ -319,6 +328,12 @@ final class BrowserPageApp: NSObject, NSApplicationDelegate {
     private var isQuitting = false
 
     private let supportedIntervals = [5, 10, 15, 30, 60]
+    private let supportedAppearances: [(mode: String, title: String)] = [
+        ("system", "跟随系统"),
+        ("dark", "深色"),
+        ("light", "浅色"),
+        ("eink", "墨水屏")
+    ]
 
     private var autoCheckEnabled: Bool {
         get {
@@ -522,6 +537,26 @@ final class BrowserPageApp: NSObject, NSApplicationDelegate {
             ? "ETF拯救世界 · 有 \(unreadChangeCount) 条未读更新"
             : "ETF拯救世界 · 后台监控中"
         NSApp.dockTile.badgeLabel = unreadChangeCount > 0 ? "\(unreadChangeCount)" : nil
+    }
+
+    func configureAppearanceMenu(_ menu: NSMenu) {
+        viewAppearanceMenu = menu
+        populateAppearanceMenu(menu)
+    }
+
+    private func populateAppearanceMenu(_ menu: NSMenu) {
+        menu.removeAllItems()
+        for option in supportedAppearances {
+            let item = NSMenuItem(
+                title: option.title,
+                action: #selector(selectAppearance(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = option.mode
+            item.state = (option.mode == currentAppearance) ? .on : .off
+            menu.addItem(item)
+        }
     }
 
     func configureSyncPreferencesMenu(_ menu: NSMenu) {
@@ -953,6 +988,15 @@ final class BrowserPageApp: NSObject, NSApplicationDelegate {
         webView.evaluateJavaScript("window.cycleAppearance && window.cycleAppearance();")
     }
 
+    @objc func selectAppearance(_ sender: NSMenuItem) {
+        guard let mode = sender.representedObject as? String,
+              supportedAppearances.contains(where: { $0.mode == mode }) else { return }
+        applyWindowAppearance(mode)
+        if let quoted = encodeJSString(mode) {
+            webView.evaluateJavaScript("window.setAppearance && window.setAppearance(\(quoted));")
+        }
+    }
+
     @objc func handleTextSizeSegment(_ sender: NSSegmentedControl) {
         if sender.selectedSegment == 0 {
             zoomOut(sender)
@@ -986,36 +1030,58 @@ final class BrowserPageApp: NSObject, NSApplicationDelegate {
     }
 
     private func applyWindowAppearance(_ mode: String) {
-        currentAppearance = mode
-        defaults.set(mode, forKey: PreferenceKey.appearance)
-        switch mode {
+        let normalized = supportedAppearances.contains(where: { $0.mode == mode }) ? mode : "system"
+        currentAppearance = normalized
+        defaults.set(normalized, forKey: PreferenceKey.appearance)
+        switch normalized {
         case "dark":
             window.appearance = NSAppearance(named: .darkAqua)
+            window.backgroundColor = .windowBackgroundColor
         case "light":
             window.appearance = NSAppearance(named: .aqua)
+            window.backgroundColor = .windowBackgroundColor
+        case "eink":
+            window.appearance = NSAppearance(named: .aqua)
+            window.backgroundColor = NSColor(srgbRed: 0xEA / 255.0, green: 0xEA / 255.0, blue: 0xE4 / 255.0, alpha: 1.0)
         default:
             window.appearance = nil
+            window.backgroundColor = .windowBackgroundColor
         }
-        updateAppearanceButton()
+        updateAppearanceUI()
     }
 
-    private func updateAppearanceButton() {
-        guard let button = appearanceButton else { return }
+    private func updateAppearanceUI() {
+        if let menu = viewAppearanceMenu {
+            populateAppearanceMenu(menu)
+        }
+        if let menu = toolbarAppearanceMenu {
+            populateAppearanceMenu(menu)
+        }
+        guard let item = appearanceToolbarItem else { return }
         let symbolName: String
+        let fallbackSymbol: String
         let tip: String
         switch currentAppearance {
         case "dark":
             symbolName = "moon.stars"
-            tip = "当前外观：深色（点击切换，⌥⌘T）"
+            fallbackSymbol = "moon"
+            tip = "当前外观：深色（点击选择，⌥⌘T 切换）"
         case "light":
             symbolName = "sun.max"
-            tip = "当前外观：浅色（点击切换，⌥⌘T）"
+            fallbackSymbol = "sun.min"
+            tip = "当前外观：浅色（点击选择，⌥⌘T 切换）"
+        case "eink":
+            symbolName = "text.book.closed"
+            fallbackSymbol = "doc.plaintext"
+            tip = "当前外观：墨水屏（点击选择，⌥⌘T 切换）"
         default:
             symbolName = "circle.lefthalf.filled"
-            tip = "当前外观：跟随系统（点击切换，⌥⌘T）"
+            fallbackSymbol = "circle.lefthalf.filled"
+            tip = "当前外观：跟随系统（点击选择，⌥⌘T 切换）"
         }
-        button.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: tip)
-        button.toolTip = tip
+        item.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: tip)
+            ?? NSImage(systemSymbolName: fallbackSymbol, accessibilityDescription: tip)
+        item.toolTip = tip
     }
 
     private func updateSearchUI(matchedPosts: Int, totalHits: Int, currentHit: Int, query: String) {
@@ -1169,6 +1235,7 @@ extension BrowserPageApp: NSToolbarDelegate {
             )
             button.bezelStyle = .texturedRounded
             button.toolTip = "显示 / 隐藏目录侧边栏（⌥⌘S）"
+            sidebarToggleButton = button
             item.view = button
             item.label = "目录"
             return item
@@ -1235,17 +1302,15 @@ extension BrowserPageApp: NSToolbarDelegate {
             return item
 
         case .appearance:
-            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
-            let button = NSButton(
-                image: NSImage(systemSymbolName: "circle.lefthalf.filled", accessibilityDescription: "切换外观")!,
-                target: self,
-                action: #selector(cycleAppearance(_:))
-            )
-            button.bezelStyle = .texturedRounded
-            item.view = button
+            let item = NSMenuToolbarItem(itemIdentifier: itemIdentifier)
+            let menu = NSMenu(title: "外观")
+            populateAppearanceMenu(menu)
+            item.menu = menu
+            item.showsIndicator = true
             item.label = "外观"
-            appearanceButton = button
-            updateAppearanceButton()
+            appearanceToolbarItem = item
+            toolbarAppearanceMenu = menu
+            updateAppearanceUI()
             return item
 
         case .refresh:
@@ -1398,6 +1463,14 @@ extension BrowserPageApp: WKScriptMessageHandler {
             }
             if let postId = body["postId"] as? String {
                 defaults.set(postId, forKey: PreferenceKey.currentPostId)
+            }
+        case "sidebarState":
+            let visible = body["visible"] as? Bool ?? false
+            let narrow = body["narrow"] as? Bool ?? false
+            if narrow {
+                sidebarToggleButton?.toolTip = visible ? "收起目录抽屉（⌥⌘S）" : "打开目录抽屉（⌥⌘S）"
+            } else {
+                sidebarToggleButton?.toolTip = visible ? "隐藏目录侧边栏（⌥⌘S）" : "显示目录侧边栏（⌥⌘S）"
             }
         case "bannerReloaded":
             hasPendingUnloadedUpdate = false

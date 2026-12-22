@@ -22,16 +22,24 @@
       <h1>ETF拯救世界 发言整理</h1>
       <div class="summary" role="status">正在读取归档…</div>
       <div class="hero-actions">
+        <button id="drawer-open-btn" class="appearance-toggle drawer-open-btn" type="button" aria-controls="reader-sidebar" aria-expanded="false">目录导航</button>
         <button id="appearance-toggle" class="appearance-toggle" type="button">外观：跟随系统</button>
         <button id="toggle-all-posts" class="appearance-toggle" type="button">展开全部长文</button>
       </div>
       <nav class="quick-nav timeline-bar" aria-label="按年月阅读"></nav>
     </section>
     <section class="layout">
-      <aside class="sidebar" aria-label="目录导航">
+      <aside id="reader-sidebar" class="sidebar" aria-label="目录导航">
         <div class="sidebar-head">
-          <h2 class="sidebar-title">目录导航</h2>
-          <span class="sidebar-note"></span>
+          <div class="sidebar-head-main">
+            <h2 class="sidebar-title">目录导航</h2>
+            <span class="sidebar-note"></span>
+          </div>
+          <div class="sidebar-head-actions">
+            <button id="toc-locate-btn" class="sidebar-icon-btn" type="button" title="定位到当前阅读位置" aria-label="定位到当前阅读位置">定位</button>
+            <button id="toc-collapse-btn" class="sidebar-icon-btn" type="button" title="收起全部月份" aria-label="收起全部月份">收起</button>
+            <button id="sidebar-close" class="sidebar-close-btn" type="button" title="关闭目录 (Esc)" aria-label="关闭目录">×</button>
+          </div>
         </div>
         <input id="toc-search" class="search" type="search" placeholder="全文搜索标题、正文或帖子 ID">
         <div id="search-meta" class="search-meta">
@@ -47,6 +55,7 @@
       <section class="content" aria-label="发言正文"></section>
     </section>
   </main>
+  <div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div>
   <div id="lightbox" class="lightbox" role="dialog" aria-modal="true" aria-label="图片预览" aria-hidden="true">
     <button id="lightbox-close" class="lightbox-close" type="button" aria-label="关闭预览">×</button>
     <button id="lightbox-prev" class="lightbox-nav lightbox-prev hidden" type="button" aria-label="上一张图片">‹</button>
