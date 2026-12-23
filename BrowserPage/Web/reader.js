@@ -218,8 +218,12 @@
   let allImages = [];
   let observer = null;
   let currentActivePostId = '';
+  let activeLinkEl = null;
   let lastActiveMonth = null;
   let lastAutoOpenedMonth = null;
+  let scrollSpyLocked = false;
+  let scrollSpyLockTimer = null;
+  let scrollSpySettleTimer = null;
   let lastMatchedPostsCount = 0;
   let timelineYearGroups = new Map();
   let timelineActiveYear = '';
@@ -476,6 +480,38 @@
     });
   }
 
+  function unlockScrollSpy() {
+    scrollSpyLocked = false;
+    if (scrollSpyLockTimer) {
+      clearTimeout(scrollSpyLockTimer);
+      scrollSpyLockTimer = null;
+    }
+    if (scrollSpySettleTimer) {
+      clearTimeout(scrollSpySettleTimer);
+      scrollSpySettleTimer = null;
+    }
+  }
+
+  function lockScrollSpy(maxMs = 750) {
+    scrollSpyLocked = true;
+    if (scrollSpyLockTimer) clearTimeout(scrollSpyLockTimer);
+    if (scrollSpySettleTimer) {
+      clearTimeout(scrollSpySettleTimer);
+      scrollSpySettleTimer = null;
+    }
+    scrollSpyLockTimer = setTimeout(unlockScrollSpy, maxMs);
+  }
+
+  function scrollTargetIntoView(target, options = {}) {
+    if (!target) return;
+    const block = options.block || 'start';
+    const rect = target.getBoundingClientRect();
+    const distance = Math.abs(rect.top);
+    const useSmooth = !options.forceInstant && distance <= window.innerHeight * 2.5;
+    lockScrollSpy(useSmooth ? 1200 : 280);
+    target.scrollIntoView({ behavior: useSmooth ? 'smooth' : 'instant', block });
+  }
+
   function renderTimelineMonths(year) {
     if (!timelineMonthsContainer) return;
     timelineActiveYear = year;
@@ -503,8 +539,23 @@
       bar.append(createEl('span', `tm-bar-fill tm-w-${bucket}`));
 
       link.append(head, bar);
-      link.addEventListener('click', () => {
-        syncTimelineActiveMonth(entry.month);
+      link.addEventListener('click', (event) => {
+        const monthEl = document.getElementById(entry.anchor);
+        if (monthEl) {
+          event.preventDefault();
+          syncTimelineActiveMonth(entry.month);
+          let sibling = monthEl.nextElementSibling;
+          while (sibling && !sibling.classList.contains('month-section')) {
+            if (sibling.classList.contains('post') && sibling.style.display !== 'none') {
+              setActiveLink(sibling.id, { forceOpen: true });
+              break;
+            }
+            sibling = sibling.nextElementSibling;
+          }
+          scrollTargetIntoView(monthEl, { block: 'start' });
+        } else {
+          syncTimelineActiveMonth(entry.month);
+        }
       });
       frag.append(link);
     }
@@ -526,9 +577,15 @@
 
   function setActiveLink(id, options = {}) {
     if (!id) return;
+    if (id === currentActivePostId && !options.forceOpen && activeLinkEl && activeLinkEl.classList.contains('active')) {
+      return;
+    }
     currentActivePostId = id;
-    postLinks.forEach((item) => item.classList.remove('active'));
-    const activeLink = linkByTarget.get(id);
+    if (activeLinkEl && activeLinkEl.dataset.target !== id) {
+      activeLinkEl.classList.remove('active');
+    }
+    const activeLink = linkByTarget.get(id) || null;
+    activeLinkEl = activeLink;
     if (activeLink) {
       activeLink.classList.add('active');
       const month = activeLink.closest('.toc-month');
@@ -568,9 +625,9 @@
       updateToggleAllButton();
     }
     target.classList.add('current');
-    target.scrollIntoView({ behavior: 'smooth', block: 'center' });
     const parentPost = target.closest('.post');
     if (parentPost) setActiveLink(parentPost.id, { forceOpen: true });
+    scrollTargetIntoView(target, { block: 'center' });
     updateSearchStatusUI(activeSearchQuery, matchedPostsCount);
     return true;
   }
@@ -680,9 +737,10 @@
     if (activeSearchQuery.trim()) runSearch('');
     const target = postById.get(postId) || document.getElementById(postId);
     if (!target) return false;
-    if (isNarrowMode()) closeDrawer();
-    target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    const narrow = isNarrowMode();
     setActiveLink(target.id, { forceOpen: true });
+    scrollTargetIntoView(target, { block: 'start', forceInstant: narrow });
+    if (narrow) closeDrawer();
     return true;
   };
 
@@ -910,9 +968,18 @@
         link.dataset.target = 'post-' + item.id;
         link.dataset.title = item.title.toLowerCase();
         link.dataset.id = item.id.toLowerCase();
-        link.addEventListener('click', () => {
-          setActiveLink(link.dataset.target, { forceOpen: true });
-          if (isNarrowMode()) closeDrawer();
+        link.addEventListener('click', (event) => {
+          const target = postById.get(link.dataset.target);
+          if (target) {
+            event.preventDefault();
+            const narrow = isNarrowMode();
+            setActiveLink(link.dataset.target, { forceOpen: true });
+            scrollTargetIntoView(target, { block: 'start', forceInstant: narrow });
+            if (narrow) closeDrawer();
+          } else {
+            setActiveLink(link.dataset.target, { forceOpen: true });
+            if (isNarrowMode()) closeDrawer();
+          }
         });
         links.append(link);
         contentFrag.append(buildArticle(item, runningIndex++));
@@ -923,6 +990,8 @@
     content.append(contentFrag);
 
     monthSections = Array.from(document.querySelectorAll('.toc-month'));
+    activeLinkEl = null;
+    currentActivePostId = '';
     lastActiveMonth = monthSections[0] || null;
     lastAutoOpenedMonth = monthSections[0] || null;
     postLinks = Array.from(document.querySelectorAll('.toc-post-link'));
@@ -952,6 +1021,7 @@
     });
 
     observer = new IntersectionObserver((entries) => {
+      if (scrollSpyLocked) return;
       const visible = entries
         .filter((entry) => entry.isIntersecting)
         .sort((a, b) => b.intersectionRatio - a.intersectionRatio);
@@ -1027,6 +1097,14 @@
     }
     updateTocCollapseButton();
   });
+  backtopSticky?.addEventListener('click', (event) => {
+    event.preventDefault();
+    const useSmooth = (window.scrollY || 0) <= window.innerHeight * 2.5;
+    lockScrollSpy(useSmooth ? 1200 : 280);
+    const firstVisiblePost = posts.find((post) => post.style.display !== 'none');
+    if (firstVisiblePost) setActiveLink(firstVisiblePost.id, { forceOpen: true });
+    window.scrollTo({ top: 0, behavior: useSmooth ? 'smooth' : 'instant' });
+  });
   document.getElementById('appearance-toggle')?.addEventListener('click', window.cycleAppearance);
   document.getElementById('toggle-all-posts')?.addEventListener('click', window.toggleAllPosts);
   document.getElementById('search-prev-btn')?.addEventListener('click', window.readerPrevHit);
@@ -1066,6 +1144,10 @@
   let positionReportTimer = null;
   function handleScroll() {
     if (backtopSticky) backtopSticky.classList.toggle('show', window.scrollY > 220);
+    if (scrollSpyLocked) {
+      if (scrollSpySettleTimer) clearTimeout(scrollSpySettleTimer);
+      scrollSpySettleTimer = setTimeout(unlockScrollSpy, 150);
+    }
     if (!positionReportTimer && window.readerReady) {
       positionReportTimer = setTimeout(() => {
         positionReportTimer = null;
@@ -1074,6 +1156,8 @@
     }
   }
   window.addEventListener('scroll', handleScroll, { passive: true });
+  window.addEventListener('wheel', () => { if (scrollSpyLocked) unlockScrollSpy(); }, { passive: true });
+  window.addEventListener('touchstart', () => { if (scrollSpyLocked) unlockScrollSpy(); }, { passive: true });
   handleScroll();
 
   lightbox.addEventListener('click', (event) => {
